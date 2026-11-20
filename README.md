@@ -112,29 +112,23 @@ docker build -f frontend/Dockerfile.nginx -t zef-nginx .
 
 ## Развёртывание на VPS (nginx + certbot)
 
-Альтернатива Docker — «обычный» хостинг на VPS: backend работает как служба,
-фронтенд отдаёт nginx, а SSL выпускает certbot. Готовый конфиг —
-`deploy/nginx-zef.conf` (в нём нужно указать только ваш домен).
+Проект уже разворачивается в Docker: внутренний nginx проксирует запросы между
+фронтендом и бэкендом. На хосте достаточно **отдельного nginx**, который
+принимает трафик с вашего домена и перенаправляет его в контейнер. Файл —
+`deploy/nginx-zef.conf` (нужно указать только домен).
 
-1. **Соберите и разместите фронтенд:**
-
-   ```bash
-   cd frontend && npm ci && npm run build
-   sudo mkdir -p /var/www/zef
-   sudo cp -r dist/* /var/www/zef/
-   ```
-
-2. **Запустите backend** так, чтобы он слушал `127.0.0.1:4040`
-   (например, через systemd):
+1. **Запустите проект в Docker:**
 
    ```bash
-   cd backend && cargo build --release
-   ZEF_ADDR=127.0.0.1:4040 DATA_DIR=/var/lib/zef ./target/release/zef
+   cp .env.example .env   # задайте DATA_DIR и при необходимости ZEF_HTTP_PORT
+   docker compose up -d --build
    ```
 
-3. **Настройте nginx:** скопируйте `deploy/nginx-zef.conf` в
-   `/etc/nginx/sites-available/zef`, замените `__DOMAIN__` на ваш домен
-   и включите сайт:
+   Приложение доступно на `http://localhost:1091` (порт из `ZEF_HTTP_PORT`).
+
+2. **Настройте хост-nginx:** скопируйте `deploy/nginx-zef.conf` в
+   `/etc/nginx/sites-available/zef`, замените `__DOMAIN__` на ваш домен и,
+   если меняли порт, укажите его в `proxy_pass http://127.0.0.1:1091`.
 
    ```bash
    sudo cp deploy/nginx-zef.conf /etc/nginx/sites-available/zef
@@ -143,15 +137,15 @@ docker build -f frontend/Dockerfile.nginx -t zef-nginx .
    sudo nginx -t && sudo systemctl reload nginx
    ```
 
-4. **Выпустите SSL-сертификат** — certbot сам добавит TLS-блок
+3. **Выпустите SSL-сертификат** — certbot сам добавит TLS-блок
    и редирект http → https:
 
    ```bash
    sudo certbot --nginx -d ваш-домен
    ```
 
-> В этом сценарии прописывать SSL вручную не нужно: `certbot --nginx`
-> автоматически выпустит сертификат и подключит его к конфигу.
+> Хост-nginx просто проксирует запросы в контейнер; TLS добавляет `certbot --nginx`
+> автоматически, без ручного прописывания сертификатов.
 
 ## Структура хранилища
 
