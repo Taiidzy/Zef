@@ -12,23 +12,23 @@ COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/migrations ./migrations
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/target \
+    --mount=type=cache,target=/app/target,sharing=locked \
     mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
-    && cargo build --release --locked \
-    && rm -rf src \
-        target/release/zef \
-        target/release/deps/zef-* \
-        target/release/.fingerprint/zef-*
+    && cargo build --release --locked --bin zef \
+    # The placeholder has the same package name as the real application.
+    # Ask Cargo to remove *all* artifacts for that package (fingerprints,
+    # dep-info and incremental state included) while preserving every compiled
+    # third-party dependency in the BuildKit target cache.
+    && cargo clean --release -p zef
 
 # Step 2 — Build the real backend from the actual sources.
-# Removing the placeholder's application artifacts above forces Cargo to
-# recompile the real crate, so the binary copied below is guaranteed to come
-# from backend/src, not from the stub build. Dependencies stay cached.
+# Cargo's package-scoped clean above forces this to compile backend/src rather
+# than reuse the stub binary. Dependencies remain in the BuildKit cache.
 COPY backend/src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/target \
-    cargo build --release --locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    cargo build --release --locked --bin zef \
     && install -m0755 target/release/zef /tmp/zef
 
 # ---- Stage 2: runtime image ----
