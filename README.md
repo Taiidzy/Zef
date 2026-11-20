@@ -110,6 +110,49 @@ docker build -f backend/Dockerfile -t zef-backend .
 docker build -f frontend/Dockerfile.nginx -t zef-nginx .
 ```
 
+## Развёртывание на VPS (nginx + certbot)
+
+Альтернатива Docker — «обычный» хостинг на VPS: backend работает как служба,
+фронтенд отдаёт nginx, а SSL выпускает certbot. Готовый конфиг —
+`deploy/nginx-zef.conf` (в нём нужно указать только ваш домен).
+
+1. **Соберите и разместите фронтенд:**
+
+   ```bash
+   cd frontend && npm ci && npm run build
+   sudo mkdir -p /var/www/zef
+   sudo cp -r dist/* /var/www/zef/
+   ```
+
+2. **Запустите backend** так, чтобы он слушал `127.0.0.1:4040`
+   (например, через systemd):
+
+   ```bash
+   cd backend && cargo build --release
+   ZEF_ADDR=127.0.0.1:4040 DATA_DIR=/var/lib/zef ./target/release/zef
+   ```
+
+3. **Настройте nginx:** скопируйте `deploy/nginx-zef.conf` в
+   `/etc/nginx/sites-available/zef`, замените `__DOMAIN__` на ваш домен
+   и включите сайт:
+
+   ```bash
+   sudo cp deploy/nginx-zef.conf /etc/nginx/sites-available/zef
+   # отредактируйте server_name __DOMAIN__ → ваш домен
+   sudo ln -s /etc/nginx/sites-available/zef /etc/nginx/sites-enabled/zef
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+4. **Выпустите SSL-сертификат** — certbot сам добавит TLS-блок
+   и редирект http → https:
+
+   ```bash
+   sudo certbot --nginx -d ваш-домен
+   ```
+
+> В этом сценарии прописывать SSL вручную не нужно: `certbot --nginx`
+> автоматически выпустит сертификат и подключит его к конфигу.
+
 ## Структура хранилища
 
 ```
