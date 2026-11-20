@@ -1,0 +1,73 @@
+//! System status routes.
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::extract::State;
+use axum::Json;
+use serde_json::json;
+use std::sync::Arc;
+
+pub fn router() -> axum::Router<Arc<AppState>> {
+    axum::Router::new().route("/status", axum::routing::get(status))
+}
+
+async fn status(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+
+    let qb_status = match state.qb.check_health().await {
+        Ok(v) => json!({ "reachable": true, "version": v }),
+        Err(e) => json!({ "reachable": false, "error": e.to_string() }),
+    };
+
+    let ffmpeg_ok = check_binary(&state.config.ffmpeg_path).await;
+    let ffprobe_ok = check_binary(&state.config.ffprobe_path).await;
+
+    let films: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM films")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let episodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episodes")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+
+    let data_exists = state.data_dir.exists();
+
+    Ok(Json(json!({
+        "qbittorrent": qb_status,
+        "ffmpeg_available": ffmpeg_ok,
+        "ffprobe_available": ffprobe_ok,
+        "data_dir": state.data_dir.display().to_string(),
+        "data_dir_exists": data_exists,
+        "counts": {
+            "films": films,
+            "series": series,
+            "episodes": episodes,
+            "users": users,
+        }
+    })))
+}
+
+async fn check_binary(program: &str) -> bool {
+    tokio::process::Command::new(program)
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

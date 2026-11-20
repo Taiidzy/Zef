@@ -1,0 +1,38 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: zef-backend
+    restart: unless-stopped
+    environment:
+      ZEF_ADDR: 0.0.0.0:4040
+      # DATA_DIR in .env is a host path. The process itself always sees the
+      # stable in-container mountpoint below.
+      DATA_DIR: /app/data
+      ZEF_COOKIE_SECURE: "false"
+      TRANSCODING_ENABLED: "${TRANSCODING_ENABLED:-true}"
+      MAX_TRANSCODE_SESSIONS: "${MAX_TRANSCODE_SESSIONS:-2}"
+      MAX_TRANSCODE_RESOLUTION: "${MAX_TRANSCODE_RESOLUTION:-1080}"
+      QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"
+      QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
+      QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+    volumes:
+      - ${DATA_DIR:-./data}:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Not exposed to the host; only reachable via nginx.
+
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.nginx
+    image: zef-nginx
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${ZEF_HTTP_PORT:-1091}:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+

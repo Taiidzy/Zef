@@ -1,0 +1,420 @@
+@import "tailwindcss";
+
+/* ------------------------------------------------------------------ */
+/*  Raw design tokens (single source of truth)                         */
+/* ------------------------------------------------------------------ */
+:root {
+  --background: #25282b;
+  --surface: #303438;
+  --surface-elevated: #393d42;
+
+  --accent: #a94f35;
+  --accent-hover: #b85b40;
+  --accent-soft: #d17755;
+
+  --text-primary: #f2eee9;
+  --text-secondary: #b7b3ae;
+
+  --border: rgba(242, 238, 233, 0.12);
+  --glass: rgba(48, 52, 56, 0.68);
+}
+
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "SF Pro Display", "Segoe UI", sans-serif;
+  --font-display: "SF Pro Display", Inter, ui-sans-serif, system-ui, sans-serif;
+
+  /* Graphite neutral scale */
+  --color-ink-950: #181b1e;
+  --color-ink-925: #1e2125;
+  --color-ink-900: #25282b;
+  --color-ink-850: #2a2e32;
+  --color-ink-800: #303438;
+  --color-ink-750: #363a3f;
+  --color-ink-700: #393d42;
+  --color-ink-600: #464b50;
+  --color-ink-500: #5c6166;
+  --color-ink-400: #8b8e91;
+  --color-ink-300: #b7b3ae;
+  --color-ink-200: #cfccc7;
+  --color-ink-100: #e4e0db;
+  --color-ink-50: #f2eee9;
+
+  /* Terracotta accent */
+  --color-accent-800: #7a351f;
+  --color-accent-700: #8c3e26;
+  --color-accent-600: #9c4630;
+  --color-accent-500: #a94f35;
+  --color-accent-400: #b85b40;
+  --color-accent-300: #d17755;
+
+  /* Deep warm rust (replaces burgundy) */
+  --color-burgundy-900: #261813;
+  --color-burgundy-800: #42261c;
+  --color-burgundy-700: #5b3024;
+
+  --radius-xs: 0.4rem;
+  --radius-sm: 0.65rem;
+  --radius-md: 0.95rem;
+  --radius-lg: 1.35rem;
+  --radius-xl: 1.8rem;
+  --radius-2xl: 2.25rem;
+
+  --shadow-card: 0 28px 70px -30px rgb(0 0 0 / 0.9);
+  --shadow-glass: 0 18px 50px -22px rgb(0 0 0 / 0.7);
+  --shadow-glow: 0 12px 36px -14px rgb(169 79 53 / 0.75);
+  --shadow-hairline: inset 0 1px 0 0 rgb(255 255 255 / 0.06);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Base                                                              */
+/* ------------------------------------------------------------------ */
+html,
+body,
+#root {
+  height: 100%;
+}
+
+html {
+  overflow: hidden;
+}
+
+body {
+  margin: 0;
+  color: var(--text-primary);
+  background: var(--background);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+#root {
+  display: flex;
+  flex-direction: column;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button {
+  cursor: pointer;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: 2px solid var(--accent-400);
+  outline-offset: 2px;
+}
+::selection {
+  background: rgb(169 79 53 / 0.45);
+  color: #fff;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Fixed cinema background image                                       */
+/* ------------------------------------------------------------------ */
+.app-bg {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--background);
+  background-image:
+    linear-gradient(rgba(40, 43, 46, 0.66), rgba(40, 43, 46, 0.66)),
+    url('/images/zef-background.jpg');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+}
+
+/* ------------------------------------------------------------------ */
+/*  App shell                                                          */
+/* ------------------------------------------------------------------ */
+.app-shell {
+  position: relative;
+  z-index: 1;
+  height: calc(100dvh - 28px);
+  margin: 14px;
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 28px;
+  background: linear-gradient(135deg, rgb(56 60 65 / 0.62), rgb(37 40 43 / 0.8) 40%, rgb(30 33 36 / 0.86));
+  box-shadow:
+    0 40px 100px rgb(0 0 0 / 0.55),
+    inset 0 1px rgb(255 255 255 / 0.05);
+  backdrop-filter: blur(30px) saturate(118%);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Glassmorphism surfaces                                             */
+/* ------------------------------------------------------------------ */
+.glass {
+  background: linear-gradient(145deg, rgb(255 255 255 / 0.07), rgb(255 255 255 / 0.02));
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px rgb(255 255 255 / 0.05);
+  backdrop-filter: blur(18px) saturate(120%);
+}
+
+.glass-strong {
+  background: linear-gradient(145deg, rgb(57 61 66 / 0.8), rgb(38 42 46 / 0.88));
+  border: 1px solid rgb(242 238 233 / 0.14);
+  box-shadow:
+    0 18px 46px rgb(0 0 0 / 0.28),
+    inset 0 1px rgb(255 255 255 / 0.07);
+  backdrop-filter: blur(26px) saturate(128%);
+}
+
+.glass-faint {
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid rgb(242 238 233 / 0.08);
+  backdrop-filter: blur(12px) saturate(116%);
+}
+
+.glass-elevated {
+  background: linear-gradient(145deg, rgb(72 76 82 / 0.86), rgb(44 48 52 / 0.92));
+  border: 1px solid rgb(242 238 233 / 0.16);
+  box-shadow:
+    0 26px 60px rgb(0 0 0 / 0.35),
+    inset 0 1px rgb(255 255 255 / 0.09);
+  backdrop-filter: blur(30px) saturate(130%);
+}
+
+.glass-hover {
+  transition:
+    transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 0.3s,
+    box-shadow 0.3s,
+    background 0.3s;
+}
+.glass-hover:hover {
+  transform: translateY(-5px);
+  border-color: rgb(184 91 64 / 0.55);
+  box-shadow: 0 28px 48px -26px #000;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Buttons                                                            */
+/* ------------------------------------------------------------------ */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-size: 0.875rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: transform 0.16s ease, background 0.2s, border-color 0.2s, box-shadow 0.2s, color 0.2s;
+}
+.btn:active {
+  transform: scale(0.97);
+}
+.btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.btn-primary {
+  color: #fdfaf7;
+  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
+  box-shadow: var(--shadow-glow);
+}
+.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #c2674c, var(--accent-hover));
+}
+.btn-ghost {
+  color: var(--text-primary);
+  background: rgb(255 255 255 / 0.06);
+  border-color: rgb(255 255 255 / 0.1);
+}
+.btn-ghost:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.12);
+}
+.btn-outline {
+  color: var(--text-primary);
+  background: transparent;
+  border-color: rgb(255 255 255 / 0.22);
+}
+.btn-outline:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.08);
+  border-color: rgb(255 255 255 / 0.35);
+}
+.btn-danger {
+  color: #e8b8a8;
+  background: rgb(169 79 53 / 0.14);
+  border-color: rgb(184 91 64 / 0.35);
+}
+.btn-danger:hover:not(:disabled) {
+  background: rgb(169 79 53 / 0.26);
+}
+.btn-icon {
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border-radius: var(--radius-md);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Form fields                                                        */
+/* ------------------------------------------------------------------ */
+.field {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0.68rem 0.95rem;
+  outline: 0;
+  color: var(--text-primary);
+  background: rgb(30 33 36 / 0.4);
+  transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
+}
+.field::placeholder {
+  color: var(--text-secondary);
+}
+.field:focus {
+  background: rgb(30 33 36 / 0.52);
+  border-color: var(--accent-400);
+  box-shadow: 0 0 0 3px rgb(184 91 64 / 0.18);
+}
+select.field option {
+  background: #2a2e32;
+  color: var(--text-primary);
+}
+.field-label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  margin-bottom: 0.4rem;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Section + media rail                                               */
+/* ------------------------------------------------------------------ */
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.1rem;
+}
+.section-heading h2 {
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.media-rail {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(148px, 190px);
+  gap: 1rem;
+  overflow-x: auto;
+  padding: 2px 2px 16px;
+  scrollbar-width: none;
+}
+.media-rail::-webkit-scrollbar {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Scrollbar                                                          */
+/* ------------------------------------------------------------------ */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.14);
+  border-radius: 99px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 0.24);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Vidstack player theme                                              */
+/* ------------------------------------------------------------------ */
+media-player {
+  --media-brand: var(--accent-400);
+  --media-font-family: var(--font-sans);
+  --media-controls-color: #fff;
+  --media-range-thumb-color: var(--accent-400);
+  --media-range-track-color: rgb(255 255 255 / 0.28);
+  --media-menu-background: rgb(34 38 42 / 0.88);
+  --media-menu-border: 1px solid var(--border);
+  --media-menu-border-radius: 14px;
+  --media-menu-font-size: 0.85rem;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Animations (respect reduced motion)                                */
+/* ------------------------------------------------------------------ */
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+.skeleton {
+  background: linear-gradient(90deg, rgb(255 255 255 / 0.04), rgb(255 255 255 / 0.09), rgb(255 255 255 / 0.04));
+  background-size: 200% 100%;
+  animation: shimmer 1.6s infinite linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Responsive shell                                                   */
+/* ------------------------------------------------------------------ */
+@media (max-width: 768px) {
+  .app-shell {
+    margin: 0;
+    height: 100dvh;
+    border-radius: 0;
+    border: 0;
+  }
+  .app-bg {
+    background-attachment: scroll;
+  }
+}
+
+/* iOS safe areas (Dynamic Island / home indicator) */
+.safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}

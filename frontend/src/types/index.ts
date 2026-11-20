@@ -1,0 +1,163 @@
+export interface PublicUser {
+  id: number
+  username: string
+  email: string | null
+  role: 'admin' | 'user'
+  created_at: string
+}
+
+export interface AuthStatus {
+  authenticated: boolean
+  user: PublicUser | null
+  csrf: string | null
+}
+
+export interface Film {
+  id: string
+  title: string
+  description: string | null
+  year: number | null
+  duration_seconds: number | null
+  container_format: string | null
+  poster_url: string | null
+  added_at: string
+}
+
+export interface EpisodeL {
+  id: string
+  number: number
+  title: string | null
+  duration_seconds: number | null
+  container_format: string | null
+}
+
+export interface Season {
+  id: string
+  number: number
+  episodes: EpisodeL[]
+}
+
+export interface SeriesList {
+  id: string
+  title: string
+  year: number | null
+  poster_url: string | null
+  added_at: string
+}
+
+export interface SeriesDetail extends SeriesList {
+  description: string | null
+  seasons: Season[]
+}
+
+export interface ContinueItem {
+  media_type: 'film' | 'episode'
+  media_id: string
+  title: string
+  subtitle: string | null
+  poster_url: string | null
+  position_seconds: number
+  duration_seconds: number | null
+  last_watched_at: string
+}
+
+export interface QualityOption {
+  label: string
+  height: number | null
+  copy: boolean
+  bandwidth: number
+}
+
+export interface PlaybackInfo {
+  media_type: string
+  media_id: string
+  duration: number | null
+  width: number | null
+  height: number | null
+  qualities: QualityOption[]
+  master_url: string
+  transcoding_enabled: boolean
+  direct_play: boolean
+  playback_mode: 'auto' | 'direct_play' | 'transcode'
+}
+
+export interface WatchProgress {
+  media_type: string
+  media_id: string
+  position_seconds: number
+  duration_seconds: number | null
+  completed: boolean
+  last_watched_at: string
+}
+
+export interface Download {
+  id: number
+  hash: string | null
+  name: string
+  status: string
+  progress: number
+  downloaded_size: number
+  total_size: number
+  download_speed: number
+  upload_speed: number
+  ratio: number
+  eta_seconds: number | null
+  seeds: number
+  leeches: number
+  category: string | null
+  imported: boolean
+  import_state: string | null
+  added_at: string
+  updated_at: string
+}
+
+export interface ImportPreview {
+  suggested_kind: 'film' | 'series'
+  suggested_title: string
+  files: Array<{ path: string; season: number | null; episode: number | null }>
+}
+
+/** A single file within a torrent (qBittorrent `torrents/files`). */
+export interface TorrentFile {
+  index: number
+  name: string
+  size: number
+  progress: number
+  priority: number
+}
+
+export interface SystemStatus {
+  qbittorrent: { reachable: boolean; version?: string; error?: string }
+  ffmpeg_available: boolean
+  ffprobe_available: boolean
+  data_dir: string
+  data_dir_exists: boolean
+  counts: { films: number; series: number; episodes: number; users: number }
+}
+
+export interface Settings {
+  storage_path: string
+  qb_url: string
+  qb_username: string
+  qb_has_password: boolean
+  transcode_max_concurrent: number
+  transcoding_enabled: boolean
+  transcode_max_resolution: number
+  playback_mode: 'auto' | 'direct_play' | 'transcode'
+  ffmpeg_threads: number | null
+}
+
+export interface FavoriteItem {
+  media_type: 'film' | 'series'
+  media_id: string
+  title: string
+  year: number | null
+  poster_url: string | null
+  added_at: string
+}
+
+export interface ImportOutcome {
+  films_imported: number
+  series_imported: number
+  import_state: string
+}

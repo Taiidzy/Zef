@@ -1,0 +1,269 @@
+//! Download routes: list, add, control, and import completed torrents.
+
+use crate::error::{ApiError, ApiResult};
+use crate::models::download::{AddMagnetRequest, DeleteDownloadRequest, Download, DownloadView};
+use crate::services::media::importer::{self, ForceKind};
+use crate::state::AppState;
+use axum::body::Bytes;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::Json;
+use serde::Deserialize;
+use std::sync::Arc;
+
+pub fn router() -> axum::Router<Arc<AppState>> {
+    axum::Router::new()
+        .route("/", axum::routing::get(list).post(add_magnet))
+        .route("/file", axum::routing::post(add_file))
+        .route("/{hash}/files", axum::routing::get(torrent_files))
+        .route("/{hash}/files/priority", axum::routing::post(set_file_priority))
+        .route("/{hash}/pause", axum::routing::post(pause))
+        .route("/{hash}/resume", axum::routing::post(resume))
+        .route("/{hash}/preview", axum::routing::get(preview_import))
+        .route("/{hash}/import", axum::routing::post(import_one))
+        .route("/{hash}", axum::routing::delete(delete_one))
+        .route("/sync", axum::routing::post(sync_now))
+}
+
+async fn list(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<DownloadView>>> {
+    // qBittorrent may be offline: still return the local download records.
+    if let Err(e) = sync_downloads(&state).await {
+        tracing::debug!("downloads sync skipped: {e}");
+    }
+    let rows: Vec<Download> = sqlx::query_as("SELECT * FROM downloads ORDER BY added_at DESC LIMIT 200")
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(rows.iter().map(DownloadView::from_download).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddMagnetQuery {
+    category: Option<String>,
+}
+
+async fn add_magnet(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AddMagnetQuery>,
+    Json(req): Json<AddMagnetRequest>,
+) -> ApiResult<axum::http::StatusCode> {
+    if req.urls.is_empty() {
+        return Err(ApiError::bad_request("No URLs provided"));
+    }
+    state.qb.add_magnets(&req.urls, q.category.as_deref().or(req.category.as_deref())).await?;
+    Ok(axum::http::StatusCode::ACCEPTED)
+}
+
+async fn add_file(
+    State(state): State<Arc<AppState>>,
+    mut mp: Multipart,
+) -> ApiResult<axum::http::StatusCode> {
+    let mut uploaded: Option<(String, Bytes)> = None;
+    while let Some(field) = mp.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+        if field.name() == Some("file") {
+            let name = field.file_name().unwrap_or("torrent.torrent").to_string();
+            let data = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
+            uploaded = Some((name, data));
+        }
+    }
+    let Some((name, data)) = uploaded else {
+        return Err(ApiError::bad_request("No file uploaded"));
+    };
+    state.qb.add_torrent_file(data.to_vec(), &name, None).await?;
+    Ok(axum::http::StatusCode::ACCEPTED)
+}
+
+async fn pause(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    state.qb.pause(&[hash]).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn resume(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    state.qb.resume(&[hash]).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// List files of a torrent for selective download.
+async fn torrent_files(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+) -> ApiResult<Json<Vec<crate::services::torrent::TorrentFile>>> {
+    let files = state.qb.files(&hash).await?;
+    Ok(Json(files))
+}
+
+#[derive(Debug, Deserialize)]
+struct FilePriorityPayload {
+    ids: Vec<i64>,
+    priority: i64,
+}
+
+/// Set download priority for selected files (0 = skip, 1 = normal, …).
+async fn set_file_priority(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+    Json(req): Json<FilePriorityPayload>,
+) -> ApiResult<axum::http::StatusCode> {
+    if req.ids.is_empty() {
+        return Err(ApiError::bad_request("No file ids provided"));
+    }
+    if !matches!(req.priority, 0 | 1 | 6 | 7) {
+        return Err(ApiError::bad_request("Unsupported file priority"));
+    }
+    state.qb.set_file_priority(&hash, &req.ids, req.priority).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn delete_one(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+    Query(q): Query<DeleteDownloadRequest>,
+) -> ApiResult<axum::http::StatusCode> {
+    state.qb.delete(&[hash], q.delete_files.unwrap_or(false)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPayload {
+    kind: Option<String>,
+    title: Option<String>,
+}
+
+async fn import_one(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+    Json(req): Json<ImportPayload>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let dl: Option<Download> = sqlx::query_as("SELECT * FROM downloads WHERE hash = ?1")
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(dl) = dl else {
+        return Err(ApiError::NotFound);
+    };
+
+    let force = match req.kind.as_deref() {
+        Some("film") => Some(ForceKind::Film),
+        Some("series") => Some(ForceKind::Series),
+        _ => None,
+    };
+
+    let outcome = importer::import_download(
+        &state.pool,
+        &state.data_dir,
+        &state.config.ffprobe_path,
+        dl.id,
+        force,
+        req.title.clone(),
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "films_imported": outcome.films_imported,
+        "series_imported": outcome.series_imported,
+        "import_state": if outcome.films_imported + outcome.series_imported > 0 { "imported" } else { "failed" },
+    })))
+}
+
+async fn preview_import(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+) -> ApiResult<Json<importer::ImportPreview>> {
+    let id: Option<i64> = sqlx::query_scalar("SELECT id FROM downloads WHERE hash = ?1")
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(id) = id else { return Err(ApiError::NotFound) };
+    Ok(Json(importer::preview_download(&state.pool, id).await?))
+}
+
+async fn sync_now(State(state): State<Arc<AppState>>) -> ApiResult<axum::http::StatusCode> {
+    sync_downloads(&state).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Pull live torrent state from qBittorrent into the DB.
+pub async fn sync_downloads(state: &Arc<AppState>) -> ApiResult<()> {
+    let torrents = match state.qb.torrents().await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("qb sync failed: {e}");
+            return Err(e);
+        }
+    };
+
+    for t in torrents {
+        upsert_torrent(state, &t).await?;
+    }
+
+    // Never import automatically: filename heuristics are only a suggestion
+    // and qBittorrent must retain its source files for seeding. The UI exposes
+    // an explicit import action once the user has reviewed the download.
+
+    Ok(())
+}
+
+async fn upsert_torrent(state: &Arc<AppState>, t: &crate::services::torrent::TorrentInfo) -> ApiResult<()> {
+    let now = crate::utils::now_rfc3339();
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM downloads WHERE hash = ?1")
+        .bind(&t.hash)
+        .fetch_optional(&state.pool)
+        .await?;
+
+    let progress = (t.progress * 100.0).min(100.0);
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE downloads SET name=?1, save_path=?2, content_path=?3, status=?4, progress=?5,
+             downloaded_size=?6, total_size=?7, download_speed=?8, upload_speed=?9, ratio=?10, category=?11, eta_seconds=?12, seeds=?13, leeches=?14, updated_at=?15
+             WHERE id=?16",
+        )
+        .bind(&t.name)
+        .bind(&t.save_path)
+        .bind(&t.content_path)
+        .bind(&t.state)
+        .bind(progress)
+        .bind(t.downloaded)
+        .bind(t.size)
+        .bind(t.dlspeed)
+        .bind(t.upspeed)
+        .bind(t.ratio)
+        .bind(if t.category.is_empty() { String::new() } else { t.category.clone() })
+        .bind(t.eta)
+        .bind(t.num_seeds)
+        .bind(t.num_leechs)
+        .bind(&now)
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO downloads (hash, name, save_path, content_path, status, progress, downloaded_size, total_size, download_speed, upload_speed, ratio, category, eta_seconds, seeds, leeches, added_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)",
+        )
+        .bind(&t.hash)
+        .bind(&t.name)
+        .bind(&t.save_path)
+        .bind(&t.content_path)
+        .bind(&t.state)
+        .bind(progress)
+        .bind(t.downloaded)
+        .bind(t.size)
+        .bind(t.dlspeed)
+        .bind(t.upspeed)
+        .bind(t.ratio)
+        .bind(if t.category.is_empty() { String::new() } else { t.category.clone() })
+        .bind(t.eta)
+        .bind(t.num_seeds)
+        .bind(t.num_leechs)
+        .bind(&now)
+        .execute(&state.pool)
+        .await?;
+    }
+    Ok(())
+}

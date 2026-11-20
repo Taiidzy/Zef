@@ -1,0 +1,29 @@
+# Dependencies / build artifacts
+node_modules/
+dist/
+target/
+*.db
+*.sqlite
+*.sqlite3
+
+# Runtime data — never publish private media library / database / downloads
+data/
+
+# Environment & secrets (keep the example)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# OS / editor / misc
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
