@@ -134,6 +134,7 @@ async fn delete_one(
 struct ImportPayload {
     kind: Option<String>,
     title: Option<String>,
+    description: Option<String>,
 }
 
 async fn import_one(
@@ -162,12 +163,15 @@ async fn import_one(
         dl.id,
         force,
         req.title.clone(),
+        req.description.clone(),
     )
     .await?;
 
     Ok(Json(serde_json::json!({
         "films_imported": outcome.films_imported,
         "series_imported": outcome.series_imported,
+        "film_ids": outcome.film_ids,
+        "series_ids": outcome.series_ids,
         "import_state": if outcome.films_imported + outcome.series_imported > 0 { "imported" } else { "failed" },
     })))
 }

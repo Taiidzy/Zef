@@ -169,5 +169,9 @@ export interface FavoriteItem {
 export interface ImportOutcome {
   films_imported: number
   series_imported: number
+  /** Library ids created by a film import (one per video). */
+  film_ids: string[]
+  /** Library id created by a series import. */
+  series_ids: string[]
   import_state: string
 }
