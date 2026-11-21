@@ -18,7 +18,7 @@ import {
 import 'vidstack/player'
 import Hls from 'hls.js'
 import { api } from '../services/api'
-import type { EpisodeL, PlaybackInfo, QualityOption, WatchProgress } from '../types'
+import type { EpisodeL, PlaybackInfo, WatchProgress } from '../types'
 import { Spinner } from '../components/ui'
 import { fmtTime } from '../services/format'
 
@@ -47,11 +47,9 @@ export default function Watch() {
   const [muted, setMuted] = useState(false)
   const [full, setFull] = useState(false)
   const [rate, setRate] = useState(1)
-  const [quality, setQuality] = useState<string>('auto')
   const [showSettings, setShowSettings] = useState(false)
   const [showEps, setShowEps] = useState(false)
   const [ended, setEnded] = useState(false)
-  const [sourceKey, setSourceKey] = useState(0)
   const [controlsVisible, setControlsVisible] = useState(true)
   // Media is not usable until vidstack has loaded it; touching play()/seek/
   // volume before that throws "[vidstack] media not ready".
@@ -172,7 +170,7 @@ export default function Watch() {
       el.removeEventListener('can-play', onLoaded)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceKey])
+  }, [])
 
   // Save on unmount / page leave
   useEffect(() => {
@@ -276,46 +274,25 @@ export default function Watch() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceKey, ready])
+  }, [ready])
 
-  const getSrc = (choice: string, start: number) => {
-    if (info?.direct_play && (!info.transcoding_enabled || info.playback_mode !== 'transcode')) {
-      return { mode: 'video' as Mode, src: `/api/player/file/${type}/${id}` }
-    }
-    if (choice === 'auto') {
-      return { mode: 'hls' as Mode, src: `/api/player/hls/${type}/${id}/master.m3u8?t=${start.toFixed(2)}` }
-    }
-    const opt = info?.qualities.find((q) => q.label === choice)
-    if (opt?.copy) {
-      return { mode: 'video' as Mode, src: `/api/player/file/${type}/${id}` }
-    }
-    return {
-      mode: 'hls' as Mode,
-      src: `/api/player/hls/${type}/${id}/${choice}/index.m3u8?start=${start.toFixed(2)}`,
-    }
+  // Always play the original media directly (no transcoding / quality
+  // selection). Files are normalized to MP4 at import, so they stream fine.
+  const { mode: currentMode, src: currentSrc } = {
+    mode: 'video' as Mode,
+    src: `/api/player/file/${type}/${id}`,
   }
 
-  const { mode: currentMode, src: currentSrc } = getSrc(quality, startPos.current)
-
-  if (info && !info.direct_play && !info.transcoding_enabled) {
+  if (!info?.direct_play) {
     return (
       <div className="min-h-screen app-bg flex items-center justify-center p-6">
         <div className="glass-strong rounded-2xl p-8 text-center max-w-md">
           <div className="text-accent-400 font-semibold mb-2">Файл несовместим с Direct Play</div>
-          <p className="text-sm text-ink-400 mb-5">Транскодирование отключено в настройках сервера. Включите его или добавьте MP4 (H.264 + AAC).</p>
+          <p className="text-sm text-ink-400 mb-5">Переимпортируйте медиа — файлы должны быть в формате MP4 (H.264 + AAC).</p>
           <button onClick={() => navigate(-1)} className="btn btn-ghost px-4 h-10">Назад</button>
         </div>
       </div>
     )
-  }
-
-  const pickQuality = (q: string) => {
-    const el = playerRef.current
-    const keep = ready ? el?.currentTime || currentTime : currentTime
-    startPos.current = keep
-    setQuality(q)
-    setSourceKey((k) => k + 1)
-    setShowSettings(false)
   }
 
   const togglePlay = () => {
@@ -485,7 +462,7 @@ export default function Watch() {
           onMouseLeave={() => setControlsVisible(false)}
           className="w-full max-w-6xl aspect-video rounded-2xl overflow-hidden bg-black shadow-card relative group"
         >
-          <media-player key={sourceKey} ref={playerRef} className="w-full h-full" playsinline="">
+          <media-player ref={playerRef} className="w-full h-full" playsinline="">
             {currentMode === 'hls' ? (
               <hls src={currentSrc} />
             ) : (
@@ -580,14 +557,13 @@ export default function Watch() {
 
               <div className="flex-1" />
 
-              {/* settings menu */}
+              {/* settings menu (speed only; quality is not selectable) */}
               <div className="relative">
                 <button
                   onClick={() => setShowSettings((s) => !s)}
                   className="flex items-center gap-1.5 text-white/80 hover:text-white text-xs"
                 >
                   <FiSettings size={17} />
-                  <span className="hidden sm:inline">{quality === 'auto' ? 'Auto' : quality}</span>
                 </button>
                 <AnimatePresence>
                   {showSettings && (
@@ -595,18 +571,8 @@ export default function Watch() {
                       initial={{ opacity: 0, y: 6 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 6 }}
-                      className="absolute bottom-10 right-0 glass-strong rounded-xl p-1.5 min-w-[170px] shadow-xl"
+                      className="absolute bottom-10 right-0 glass-strong rounded-xl p-1.5 min-w-[160px] shadow-xl"
                     >
-                      <MenuLabel>Качество</MenuLabel>
-                      <MenuRow active={quality === 'auto'} onClick={() => pickQuality('auto')}>
-                        Auto (Адаптивно)
-                      </MenuRow>
-                      {(info?.qualities || []).map((q: QualityOption) => (
-                        <MenuRow key={q.label} active={quality === q.label} onClick={() => pickQuality(q.label)}>
-                          {q.label}
-                        </MenuRow>
-                      ))}
-                      <div className="h-px bg-white/10 my-1" />
                       <MenuLabel>Скорость</MenuLabel>
                       {[0.5, 1, 1.25, 1.5, 2].map((r) => (
                         <MenuRow key={r} active={rate === r} onClick={() => setSpeed(r)}>

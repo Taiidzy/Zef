@@ -4,11 +4,14 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 pub fn router() -> axum::Router<Arc<AppState>> {
-    axum::Router::new().route("/status", axum::routing::get(status))
+    axum::Router::new()
+        .route("/status", axum::routing::get(status))
+        .route("/cleanup", axum::routing::post(cleanup))
 }
 
 async fn status(
@@ -70,4 +73,31 @@ async fn check_binary(program: &str) -> bool {
         .await
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[derive(Debug, Deserialize)]
+struct CleanupPayload {
+    /// `full` — everything except users; `partial` — also keep downloads.
+    scope: String,
+}
+
+async fn cleanup(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+    Json(req): Json<CleanupPayload>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    let keep_downloads = match req.scope.as_str() {
+        "partial" => true,
+        "full" => false,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unknown cleanup scope: {other} (expected 'full' or 'partial')"
+            )));
+        }
+    };
+    let res = crate::services::storage::cleanup(&state, keep_downloads).await?;
+    Ok(Json(res))
 }

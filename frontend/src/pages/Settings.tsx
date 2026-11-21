@@ -360,6 +360,8 @@ function MediaTab() {
   const [resolution, setResolution] = useState('1080')
   const [mode, setMode] = useState<SettingsType['playback_mode']>('auto')
   const [msg, setMsg] = useState('')
+  const [cleaning, setCleaning] = useState(false)
+  const [cleanMsg, setCleanMsg] = useState('')
 
   useEffect(() => {
     if (!data) return
@@ -388,8 +390,28 @@ function MediaTab() {
     }
   }
 
+  const doCleanup = async (scope: 'full' | 'partial') => {
+    const confirmMsg =
+      scope === 'full'
+        ? 'Полная очистка удалит всю медиатеку, историю загрузок, прогресс и файлы на диске. Пользователи и настройки останутся. Продолжить?'
+        : 'Частичная очистка удалит медиатеку и файлы на диске, но сохранит историю загрузок и пользователей. Продолжить?'
+    if (!window.confirm(confirmMsg)) return
+    setCleaning(true)
+    setCleanMsg('')
+    try {
+      await api.post('/system/cleanup', { scope })
+      setCleanMsg('Хранилище очищено.')
+      reload()
+    } catch (error) {
+      setCleanMsg(error instanceof Error ? error.message : 'Ошибка очистки')
+    } finally {
+      setCleaning(false)
+    }
+  }
+
   return (
-    <Card title="Хранилище и транскодирование">
+    <>
+      <Card title="Хранилище и транскодирование">
       <form onSubmit={save} className="flex flex-col gap-5 max-w-md">
         <div className="rounded-xl bg-white/[0.03] px-4 py-3">
           <div className="field-label">Корневой путь данных</div>
@@ -432,6 +454,26 @@ function MediaTab() {
         <Button type="submit" variant="primary" className="w-fit">Сохранить</Button>
       </form>
     </Card>
+
+    <Card title="Очистка хранилища">
+      <p className="text-sm text-ink-400 mb-4">
+        Удаляет медиатеку и файлы на диске (films/serials/posters/кэш транскодирования).
+        Пользователи и настройки сохраняются.
+      </p>
+      <div className="flex gap-3 flex-wrap">
+        <Button variant="danger" loading={cleaning} onClick={() => doCleanup('partial')}>
+          Частичная очистка
+        </Button>
+        <Button variant="danger" loading={cleaning} onClick={() => doCleanup('full')}>
+          Полная очистка
+        </Button>
+      </div>
+      <p className="text-xs text-ink-500 mt-3">
+        Частичная — очищает всё, кроме истории загрузок и пользователей. Полная — очищает всё, кроме пользователей.
+      </p>
+      {cleanMsg && <div className="text-sm text-ink-300 mt-3">{cleanMsg}</div>}
+      </Card>
+    </>
   )
 }
 

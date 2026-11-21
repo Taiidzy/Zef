@@ -92,6 +92,7 @@ pub async fn start_import(
             &st.pool,
             &st.data_dir,
             &st.config.ffprobe_path,
+            &st.config.ffmpeg_path,
             download_id,
             force,
             title,
