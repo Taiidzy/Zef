@@ -46,9 +46,29 @@ pub struct TorrentInfo {
     #[serde(default)]
     pub num_leechs: i64,
     /// qBittorrent tags. The `zef` tag marks torrents added through Zef —
-    /// only those are ever removed by the cleanup task.
-    #[serde(default)]
+    /// only those are ever removed by the cleanup task. Deserialized
+    /// leniently (array, single string, `null` or missing all accepted).
+    #[serde(default, deserialize_with = "de_tags")]
     pub tags: Vec<String>,
+}
+
+/// Tolerant reader for qBittorrent `tags` — some builds report an array, a
+/// single string, or `null`; all of those must not break the whole list.
+fn de_tags<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(match value {
+        Some(serde_json::Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        Some(serde_json::Value::String(s)) => {
+            s.split_whitespace().map(String::from).collect()
+        }
+        _ => Vec::new(),
+    })
 }
 
 /// Tag applied to every torrent Zef adds to qBittorrent.
@@ -240,10 +260,17 @@ impl QbClient {
             .send()
             .await
             .map_err(|e| ApiError::External(format!("qb torrents: {e}")))?;
-        let data: Vec<TorrentInfo> = resp
-            .json()
-            .await
-            .map_err(|e| ApiError::External(format!("qb parse: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(ApiError::External(format!("qb torrents: http {status}")));
+        }
+        let data: Vec<TorrentInfo> = serde_json::from_str(&text).map_err(|e| {
+            // Show the actual payload so a flaky reverse proxy (HTML error
+            // page, auth challenge, …) is distinguishable from a schema issue.
+            let snippet: String = text.chars().take(300).collect();
+            ApiError::External(format!("qb parse: {e}; body starts with: {snippet:?}"))
+        })?;
         Ok(data)
     }
 
