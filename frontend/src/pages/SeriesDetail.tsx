@@ -118,7 +118,10 @@ export default function SeriesDetailPage() {
       {/* Backdrop */}
       <div className="relative">
         <div className="absolute inset-0">
-          {s.poster_url ? (
+          {s.backdrop_url ? (
+            <img src={s.backdrop_url} alt="" className="w-full h-full object-cover object-top" />
+          ) : s.poster_url ? (
+            // No separate backdrop: fall back to the stretched poster.
             <img src={s.poster_url} alt="" className="w-full h-full object-cover object-top" />
           ) : (
             <div className="w-full h-full bg-gradient-to-br from-ink-700 via-ink-850 to-burgundy-900/70" />
@@ -254,7 +257,7 @@ export default function SeriesDetailPage() {
         open={editOpen}
         mediaType="series"
         id={s.id}
-        initial={{ title: s.title, description: s.description || '', year: s.year, posterUrl: s.poster_url }}
+        initial={{ title: s.title, description: s.description || '', year: s.year, posterUrl: s.poster_url, backdropUrl: s.backdrop_url }}
         onClose={() => setEditOpen(false)}
         onSaved={() => series.reload()}
       />

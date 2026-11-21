@@ -53,12 +53,11 @@ export default function EditMediaModal({
         fd.append('poster', posterFile)
         await api.post(`/${mediaType}s/${id}/poster`, fd)
       }
-      if (mediaType === 'film' && backdropFile) {
+      if (backdropFile) {
         const fd = new FormData()
         fd.append('backdrop', backdropFile)
-        await api.post(`/films/${id}/backdrop`, fd)
-      }
-      onSaved()
+        await api.post(`/${mediaType}s/${id}/backdrop`, fd)
+      }      onSaved()
       onClose()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Ошибка сохранения')
@@ -123,8 +122,7 @@ export default function EditMediaModal({
           </div>
         </div>
 
-        {mediaType === 'film' && (
-          <div className="rounded-xl bg-black/20 border border-white/10 p-3">
+        <div className="rounded-xl bg-black/20 border border-white/10 p-3">
             <button
               type="button"
               onClick={() => backdropRef.current?.click()}
@@ -150,7 +148,6 @@ export default function EditMediaModal({
               Используется как фон шапки. Не задан — будет показан постер (растянутый).
             </p>
           </div>
-        )}
 
         <div>
           <label className="field-label">Описание</label>

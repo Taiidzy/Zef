@@ -8,6 +8,7 @@ pub struct Series {
     pub description: Option<String>,
     pub year: Option<i64>,
     pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
     pub added_at: String,
 }
 
@@ -65,6 +66,8 @@ pub struct SeriesDetail {
     pub description: Option<String>,
     pub year: Option<i64>,
     pub poster_url: Option<String>,
+    /// Wide backdrop/banner; `None` when only a poster exists.
+    pub backdrop_url: Option<String>,
     pub added_at: String,
     pub seasons: Vec<SeasonView>,
 }

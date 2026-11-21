@@ -49,6 +49,8 @@ export interface SeriesList {
 
 export interface SeriesDetail extends SeriesList {
   description: string | null
+  /** Wide backdrop/banner; null when only a poster exists. */
+  backdrop_url: string | null
   seasons: Season[]
 }
 
@@ -81,6 +83,12 @@ export interface PlaybackInfo {
   transcoding_enabled: boolean
   direct_play: boolean
   playback_mode: 'auto' | 'direct_play' | 'transcode'
+  /** Display title (film title, or series title for an episode). */
+  title: string | null
+  /** Secondary label, e.g. "S02E05" for an episode. */
+  subtitle: string | null
+  /** Episode navigation (present only for `episode` media). */
+  seasons: Array<{ number: number; episodes: Array<{ id: string; number: number; title: string | null }> }> | null
 }
 
 export interface WatchProgress {

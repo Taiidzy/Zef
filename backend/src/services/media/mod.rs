@@ -88,6 +88,7 @@ pub async fn get_series_detail(pool: &SqlitePool, id: &str) -> ApiResult<Option<
         description: series.description.clone(),
         year: series.year,
         poster_url: poster_url(&series.poster_path),
+        backdrop_url: poster_url(&series.backdrop_path),
         added_at: series.added_at.clone(),
         seasons: season_views,
     }))

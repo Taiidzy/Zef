@@ -3,6 +3,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::services::ffprobe;
+use crate::services::media;
 use crate::services::streaming::{self, QualityOption};
 use crate::services::settings;
 use crate::state::AppState;
@@ -48,6 +49,25 @@ struct PlaybackInfo {
     transcoding_enabled: bool,
     direct_play: bool,
     playback_mode: String,
+    /// Display title (film title, or series title for an episode).
+    title: Option<String>,
+    /// Secondary label, e.g. "S02E05" for an episode.
+    subtitle: Option<String>,
+    /// Episode navigation (present only for `episode` media).
+    seasons: Option<Vec<SeasonNav>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SeasonNav {
+    number: i64,
+    episodes: Vec<EpisodeNav>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EpisodeNav {
+    id: String,
+    number: i64,
+    title: Option<String>,
 }
 
 async fn playback_info(
@@ -62,6 +82,10 @@ async fn playback_info(
     let playback_mode = settings::get(&state.pool, settings::KEY_PLAYBACK_MODE)
         .await?.unwrap_or_else(|| "auto".into());
 
+    // Metadata for the player header and (for episodes) season/episode
+    // navigation.
+    let (title, subtitle, seasons) = metadata_for(&state, &media_type, &media_id).await?;
+
     let info = PlaybackInfo {
         media_type: media_type.clone(),
         media_id: media_id.clone(),
@@ -75,8 +99,52 @@ async fn playback_info(
         transcoding_enabled: runtime.enabled,
         direct_play,
         playback_mode,
+        title,
+        subtitle,
+        seasons,
     };
     Ok(Json(json!(info)).into_response())
+}
+
+async fn metadata_for(
+    state: &AppState,
+    media_type: &str,
+    media_id: &str,
+) -> ApiResult<(Option<String>, Option<String>, Option<Vec<SeasonNav>>)> {
+    match media_type {
+        "film" => {
+            let f = media::get_film_row(&state.pool, media_id).await?;
+            Ok((f.map(|f| f.title), None, None))
+        }
+        "episode" => {
+            let Some((ep, season, series)) =
+                media::get_episode_season_series(&state.pool, media_id).await?
+            else {
+                return Ok((None, None, None));
+            };
+            let subtitle = Some(format!("S{:02}E{:02}", season.number, ep.number));
+            let detail = media::get_series_detail(&state.pool, &season.series_id).await?;
+            let seasons = detail.map(|d| {
+                d.seasons
+                    .into_iter()
+                    .map(|s| SeasonNav {
+                        number: s.number,
+                        episodes: s
+                            .episodes
+                            .into_iter()
+                            .map(|e| EpisodeNav {
+                                id: e.id,
+                                number: e.number,
+                                title: e.title,
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            });
+            Ok((Some(series.title), subtitle, seasons))
+        }
+        _ => Ok((None, None, None)),
+    }
 }
 
 #[derive(Debug, Deserialize)]

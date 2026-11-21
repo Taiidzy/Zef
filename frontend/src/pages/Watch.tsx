@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { motion, AnimatePresence } from 'motion/react'
 import {
   FiArrowLeft,
+  FiList,
   FiMaximize,
   FiMinimize,
   FiPause,
@@ -48,6 +49,7 @@ export default function Watch() {
   const [rate, setRate] = useState(1)
   const [quality, setQuality] = useState<string>('auto')
   const [showSettings, setShowSettings] = useState(false)
+  const [showEps, setShowEps] = useState(false)
   const [ended, setEnded] = useState(false)
   const [sourceKey, setSourceKey] = useState(0)
   const [controlsVisible, setControlsVisible] = useState(true)
@@ -388,6 +390,11 @@ export default function Watch() {
     if (nextEp) navigate(`/watch/episode/${nextEp.id}`)
   }
 
+  const goToEpisode = (epId: string) => {
+    setShowEps(false)
+    navigate(`/watch/episode/${epId}`)
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen app-bg flex items-center justify-center">
@@ -411,14 +418,63 @@ export default function Watch() {
   return (
     <div className="app-bg min-h-screen flex flex-col">
       {/* Top bar */}
-      <div className="flex items-center gap-3 px-5 h-16 text-ink-300 safe-top">
+      <div className="relative flex items-center gap-3 px-5 h-16 text-ink-300 safe-top">
         <button onClick={() => navigate(-1)} className="p-2 rounded-lg hover:bg-white/5 transition-colors">
           <FiArrowLeft size={20} />
         </button>
-        <div className="min-w-0">
-          <div className="text-sm font-medium text-white truncate">{info?.media_type === 'episode' ? 'Эпизод' : 'Фильм'}</div>
-          <div className="text-[11px] text-ink-400 truncate">{currentSrc}</div>
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-medium text-white truncate">
+            {info?.title || (info?.media_type === 'episode' ? 'Эпизод' : 'Фильм')}
+          </div>
+          {info?.subtitle && (
+            <div className="text-[11px] text-ink-400 truncate">{info.subtitle}</div>
+          )}
         </div>
+
+        {/* Season/episode switcher (episodes only) */}
+        {info?.media_type === 'episode' && info.seasons && info.seasons.length > 0 && (
+          <div className="relative">
+            <button
+              onClick={() => setShowEps((s) => !s)}
+              className="flex items-center gap-1.5 px-3 h-9 rounded-lg hover:bg-white/5 text-sm text-ink-200 transition-colors"
+              aria-label="Выбрать серию"
+            >
+              <FiList size={17} />
+              <span className="hidden sm:inline">Серии</span>
+            </button>
+            <AnimatePresence>
+              {showEps && (
+                <motion.div
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 6 }}
+                  className="absolute right-0 top-12 w-64 max-h-[70vh] overflow-y-auto glass-strong rounded-xl p-2 shadow-xl z-20"
+                >
+                  {info.seasons.map((season) => (
+                    <div key={season.number} className="mb-1">
+                      <div className="px-2.5 py-1 text-[10px] uppercase tracking-widest text-ink-400">
+                        Сезон {season.number}
+                      </div>
+                      {season.episodes.map((ep) => {
+                        const active = ep.id === id
+                        return (
+                          <button
+                            key={ep.id}
+                            onClick={() => goToEpisode(ep.id)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[13px] transition-colors ${active ? 'bg-accent-500/20 text-accent-300' : 'text-ink-200 hover:bg-white/5'}`}
+                          >
+                            <span className="inline-block w-8 text-ink-400">{ep.number}</span>
+                            <span className="truncate">{ep.title || `Серия ${ep.number}`}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        )}
       </div>
 
       {/* Player */}
