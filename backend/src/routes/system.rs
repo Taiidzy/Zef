@@ -98,6 +98,6 @@ async fn cleanup(
             )));
         }
     };
-    let res = crate::services::storage::cleanup(&state, keep_downloads).await?;
+    let res = crate::services::storage::cleanup(&state.pool, &state.data_dir, keep_downloads).await?;
     Ok(Json(res))
 }
