@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../services/api'
 
 /**
@@ -66,6 +66,8 @@ export function useApi<T>(loader: () => Promise<T>, deps: unknown[] = []) {
     loading,
     refreshing,
     error,
-    reload: () => setTick((t) => t + 1),
+    // Consumers may safely use this in event-stream effects without opening
+    // a new EventSource after every refresh.
+    reload: useCallback(() => setTick((t) => t + 1), []),
   }
 }

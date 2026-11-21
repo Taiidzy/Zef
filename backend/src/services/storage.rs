@@ -28,6 +28,11 @@ pub async fn cleanup(
     sqlx::query("DELETE FROM import_jobs").execute(pool).await?;
     sqlx::query("DELETE FROM films").execute(pool).await?;
     sqlx::query("DELETE FROM series").execute(pool).await?;
+    // HLS packages and their variants follow the media rows (not FK-bound).
+    sqlx::query("DELETE FROM prepared_media").execute(pool).await?;
+    sqlx::query("DELETE FROM prepared_variants").execute(pool).await?;
+    sqlx::query("DELETE FROM variant_jobs").execute(pool).await?;
+    sqlx::query("DELETE FROM upload_sessions").execute(pool).await?;
     if keep_downloads {
         // The library is gone, so importing again must be possible: clear the
         // imported flag on the kept download history.

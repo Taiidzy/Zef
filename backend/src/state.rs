@@ -2,10 +2,9 @@
 
 use crate::config::Config;
 use crate::services::torrent::QbClient;
-use crate::services::transcoding::TranscodeManager;
+use crate::services::import_jobs::TaskEvents;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub struct AppState {
     pub config: Config,
@@ -13,5 +12,6 @@ pub struct AppState {
     /// Resolved media storage root (Data directory).
     pub data_dir: PathBuf,
     pub qb: QbClient,
-    pub transcode: Arc<TranscodeManager>,
+    pub task_events: TaskEvents,
+    pub task_processes: crate::services::import_jobs::TaskProcesses,
 }

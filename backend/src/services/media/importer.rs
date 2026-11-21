@@ -33,9 +33,7 @@ use crate::services::paths::PathMap;
 use crate::services::settings;
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::LazyLock;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +69,8 @@ pub struct ProgressUpdate {
 pub struct ProgressHandle {
     pub pool: SqlitePool,
     pub job_id: i64,
+    pub events: Option<crate::services::import_jobs::TaskEvents>,
+    pub control: Option<std::sync::Arc<crate::services::import_jobs::TaskControl>>,
 }
 
 impl ProgressHandle {
@@ -89,6 +89,9 @@ impl ProgressHandle {
         .bind(self.job_id)
         .execute(&self.pool)
         .await;
+        if let Some(events) = &self.events {
+            crate::services::import_jobs::emit(&self.pool, events, self.job_id).await;
+        }
     }
 }
 
@@ -857,113 +860,6 @@ async fn link_or_copy(src: &Path, dst: &Path, force_copy: bool) -> bool {
     tokio::fs::copy(src, dst).await.is_ok()
 }
 
-/// Whether a file is already browser-safe: MP4 container + H.264 video.
-/// Audio may be AAC/MP3; anything else triggers a conversion at import.
-fn is_browser_compatible(probe: Option<&ffprobe::MediaProbe>) -> bool {
-    let Some(p) = probe else { return false };
-    let container_ok = p
-        .container
-        .as_deref()
-        .map(|c| c.to_lowercase().contains("mp4"))
-        .unwrap_or(false);
-    let video_ok = p
-        .video_codec
-        .as_deref()
-        .map(|c| c.eq_ignore_ascii_case("h264"))
-        .unwrap_or(false);
-    container_ok && video_ok
-}
-
-/// Convert `src` to a browser-safe MP4 at `dst` (H.264 + AAC).
-///
-/// Streams the real ffmpeg output to the console and updates the import job's
-/// `current_file` with a live percentage so the UI shows conversion progress.
-/// Speed/quality balance: a medium preset with CRF 20 (visually lossless,
-/// fast enough for typical rips). The source file is never modified.
-#[allow(clippy::too_many_arguments)]
-async fn convert_to_mp4(
-    ffmpeg_path: &str,
-    src: &Path,
-    dst: &Path,
-    duration_secs: f64,
-    progress: Option<&ProgressHandle>,
-    kind: Option<String>,
-    total: usize,
-    done: usize,
-    label: &str,
-) -> ApiResult<()> {
-    std::fs::create_dir_all(dst.parent().expect("dest parent")).ok();
-    tracing::info!(
-        "convert: starting ffmpeg {} -> {} (duration={duration_secs:.1}s)",
-        src.display(),
-        dst.display()
-    );
-
-    let mut cmd = tokio::process::Command::new(ffmpeg_path);
-    cmd.arg("-y")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("info")
-        .arg("-i")
-        .arg(src)
-        .args(["-map", "0:v:0", "-map", "0:a:0?"])
-        .args(["-c:v", "libx264", "-preset", "medium", "-crf", "20"])
-        .arg("-c:a")
-        .arg("aac")
-        .args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"])
-        .arg(dst)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit()); // detailed ffmpeg logs go straight to the console
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ApiError::External(format!("ffmpeg spawn failed: {e}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ApiError::External("ffmpeg stdout unreadable".into()))?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let mut last_pct = -1i32;
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(v) = line.strip_prefix("out_time_us=") {
-            let out_us = v.trim().parse::<f64>().unwrap_or(0.0);
-            let pct = if duration_secs > 0.0 {
-                ((out_us / 1e6) / duration_secs * 100.0).clamp(0.0, 100.0) as i32
-            } else {
-                0
-            };
-            if pct != last_pct && pct % 2 == 0 {
-                last_pct = pct;
-                tracing::debug!("convert: {label} {pct}% (out_time={out_us:.0}us)");
-                if let Some(h) = progress {
-                    h.report(&ProgressUpdate {
-                        phase: "converting".into(),
-                        total,
-                        done,
-                        current: Some(format!("{label} — {pct}%")),
-                        kind: kind.clone(),
-                    })
-                    .await;
-                }
-            }
-        }
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| ApiError::External(format!("ffmpeg wait failed: {e}")))?;
-    if !status.success() {
-        tracing::error!("convert: ffmpeg failed for {} (status {status})", src.display());
-        return Err(ApiError::bad_request(format!(
-            "Failed to convert {} to MP4 (ffmpeg status {status})",
-            src.display()
-        )));
-    }
-    tracing::info!("convert: finished {} -> {}", src.display(), dst.display());
-    Ok(())
-}
 
 #[allow(clippy::too_many_arguments)]
 async fn import_as_films(
@@ -988,18 +884,21 @@ async fn import_as_films(
         let src_ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mkv").to_lowercase();
         let uuid = Uuid::new_v4().to_string();
         let probe = ffprobe::probe(ffprobe_path, f).await.ok();
-        // Normalize to MP4 unless already browser-safe (MP4 + H.264).
-        let convert = !is_browser_compatible(probe.as_ref());
-        let ext = if convert { "mp4" } else { src_ext.as_str() };
-        let dest = films_dir.join(format!("{uuid}.{ext}"));
+        let dest = films_dir.join(format!("{uuid}.{src_ext}"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-
-        if convert {
-            let dur = probe.as_ref().and_then(|p| p.duration).unwrap_or(0.0);
-            convert_to_mp4(ffmpeg_path, f, &dest, dur, progress, None, total, count, &label).await?;
-        } else if !link_or_copy(f, &dest, force_copy).await {
+        if !link_or_copy(f, &dest, force_copy).await {
             return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
         }
+        let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
+        let hls_dir = films_dir.join(format!("{uuid}.hls"));
+        let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
+        let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
+        let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
+        let h = progress.cloned(); let name = label.clone(); let kind = Some("film".to_string());
+        let control = progress.and_then(|h| h.control.clone());
+        crate::services::media::preparer::prepare_hls(ffmpeg_path, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+            let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
+        }).await?;
         if let Some(h) = progress {
             h.report(&ProgressUpdate {
                 phase: "importing".into(),
@@ -1011,12 +910,8 @@ async fn import_as_films(
             .await;
         }
 
-        let duration = probe.as_ref().and_then(|p| p.duration).map(|d| d as i64);
-        let container = if convert {
-            Some("mp4".to_string())
-        } else {
-            probe.as_ref().and_then(|p| p.container.clone())
-        };
+        let duration = probe.duration.map(|d| d as i64);
+        let container = probe.container.clone();
 
         let title = title_override
             .map(str::to_string)
@@ -1040,6 +935,9 @@ async fn import_as_films(
         .bind(poster)
         .execute(pool)
         .await?;
+        sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('film', ?1, ?2, ?3, ?4, ?5, ?6)")
+            .bind(&uuid).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
+            .bind(probe.video_codec.clone().unwrap_or_else(|| "h264".into())).bind(probe.audio_codec.clone().unwrap_or_else(|| "aac".into())).bind(probe.width).bind(probe.height).execute(pool).await?;
         count += 1;
         film_ids.push(uuid);
     }
@@ -1133,17 +1031,22 @@ async fn import_as_series(
         let season_dir = series_dir.join(format!("Season {:02}", season_no));
         std::fs::create_dir_all(&season_dir).ok();
         let probe = ffprobe::probe(ffprobe_path, f).await.ok();
-        let convert = !is_browser_compatible(probe.as_ref());
-        let ext = if convert { "mp4" } else { src_ext.as_str() };
-        let dest = season_dir.join(format!("{episode_id}.{ext}"));
+        let dest = season_dir.join(format!("{episode_id}.{src_ext}"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
 
-        if convert {
-            let dur = probe.as_ref().and_then(|p| p.duration).unwrap_or(0.0);
-            convert_to_mp4(ffmpeg_path, f, &dest, dur, progress, None, files.len(), count, &label).await?;
-        } else if !link_or_copy(f, &dest, force_copy).await {
+        if !link_or_copy(f, &dest, force_copy).await {
             return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
         }
+        let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
+        let hls_dir = season_dir.join(format!("{episode_id}.hls"));
+        let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
+        let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
+        let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
+        let h = progress.cloned(); let name = label.clone(); let kind = Some("series".to_string()); let series_total = files.len();
+        let control = progress.and_then(|h| h.control.clone());
+        crate::services::media::preparer::prepare_hls(ffmpeg_path, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+            let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total: series_total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
+        }).await?;
         if let Some(h) = progress {
             h.report(&ProgressUpdate {
                 phase: "importing".into(),
@@ -1155,12 +1058,8 @@ async fn import_as_series(
             .await;
         }
 
-        let duration = probe.as_ref().and_then(|p| p.duration).map(|d| d as i64);
-        let container = if convert {
-            Some("mp4".to_string())
-        } else {
-            probe.as_ref().and_then(|p| p.container.clone())
-        };
+        let duration = probe.duration.map(|d| d as i64);
+        let container = probe.container.clone();
         let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
         let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
 
@@ -1177,6 +1076,9 @@ async fn import_as_series(
         .bind(container)
         .execute(pool)
         .await?;
+        sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
+            .bind(&episode_id).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
+            .bind(probe.video_codec.clone().unwrap_or_else(|| "h264".into())).bind(probe.audio_codec.clone().unwrap_or_else(|| "aac".into())).bind(probe.width).bind(probe.height).execute(pool).await?;
         count += 1;
     }
 
@@ -1701,14 +1603,14 @@ mod tests {
                 .expect("film row");
         assert_eq!(row.0, "Wrath of Man");
         assert_eq!(row.2.as_deref(), Some("Wrath.of.Man.2021.MVO.mkv"));
-        // The source is an MKV with MPEG-4 video → must be normalized to MP4.
-        assert_eq!(row.3.as_deref(), Some("mp4"), "converted to mp4");
-        assert!(
-            row.1.ends_with(".mp4"),
-            "library file must be mp4: {}",
-            row.1
-        );
+        // The retained original is never silently replaced; playback comes
+        // from the separately finalised HLS package.
+        assert_eq!(row.3.as_deref(), Some("matroska,webm"));
+        assert!(row.1.ends_with(".mkv"), "original must be retained: {}", row.1);
         assert!(data_dir.join(&row.1).exists(), "library file missing: {}", row.1);
+        let hls: (String,) = sqlx::query_as("SELECT hls_path FROM prepared_media WHERE media_type='film'")
+            .fetch_one(&pool).await.expect("prepared HLS row");
+        assert!(data_dir.join(hls.0).join("index.m3u8").is_file());
 
         // The download itself is untouched: qBittorrent must keep seeding.
         assert!(file.exists(), "source file must not be moved or removed");
@@ -2048,7 +1950,7 @@ mod tests {
             .await
             .unwrap();
         let job_id = job.last_insert_rowid();
-        let handle = ProgressHandle { pool: pool.clone(), job_id };
+        let handle = ProgressHandle { pool: pool.clone(), job_id, events: None, control: None };
 
         import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, Some(&handle))
             .await

@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { motion } from 'motion/react'
-import { FiEdit, FiPlay, FiTrash2 } from 'react-icons/fi'
+import { FiEdit, FiPlay, FiSettings, FiTrash2 } from 'react-icons/fi'
 import { useApi } from '../hooks/useApi'
 import { api } from '../services/api'
 import { useAuth } from '../features/auth/AuthContext'
 import type { Film, WatchProgress } from '../types'
 import { Button, Chip, ConfirmDialog, Poster, Skeleton } from '../components/ui'
 import EditMediaModal from '../components/content/EditMediaModal'
+import ConvertModal from '../components/media/ConvertModal'
 
 function fmtDuration(sec: number | null | undefined) {
   if (!sec) return ''
@@ -21,6 +22,7 @@ export default function FilmDetail() {
   const navigate = useNavigate()
   const { user } = useAuth()
   const [editOpen, setEditOpen] = useState(false)
+  const [convertOpen, setConvertOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
@@ -111,6 +113,9 @@ export default function FilmDetail() {
                   <FiPlay size={19} />
                   {resumePos ? 'Продолжить' : 'Смотреть'}
                 </Button>
+                <Button variant="outline" size="lg" onClick={() => setConvertOpen(true)}>
+                  <FiSettings size={18} /> Конвертировать
+                </Button>
               </div>
               {resumePos > 0 && (
                 <p className="mt-3 text-xs text-ink-400">
@@ -140,6 +145,13 @@ export default function FilmDetail() {
         initial={{ title: f.title, description: f.description || '', year: f.year, posterUrl: f.poster_url, backdropUrl: f.backdrop_url }}
         onClose={() => setEditOpen(false)}
         onSaved={() => film.reload()}
+      />
+
+      <ConvertModal
+        open={convertOpen}
+        mediaType="film"
+        mediaId={f.id}
+        onClose={() => setConvertOpen(false)}
       />
 
       <ConfirmDialog

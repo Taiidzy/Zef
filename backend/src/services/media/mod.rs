@@ -1,6 +1,7 @@
 //! Media library query helpers and poster URL utilities.
 
 pub mod importer;
+pub mod preparer;
 
 use crate::error::ApiResult;
 use crate::models::film::{Film, FilmView};

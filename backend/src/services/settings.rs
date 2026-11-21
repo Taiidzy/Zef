@@ -17,6 +17,14 @@ pub const KEY_TRANSCODING_ENABLED: &str = "transcoding_enabled";
 pub const KEY_TRANSCODE_MAX_RESOLUTION: &str = "transcode_max_resolution";
 pub const KEY_PLAYBACK_MODE: &str = "playback_mode";
 pub const KEY_FFMPEG_THREADS: &str = "ffmpeg_threads";
+pub const KEY_FFMPEG_CRF: &str = "ffmpeg_crf";
+pub const KEY_FFMPEG_PRESET: &str = "ffmpeg_preset";
+
+/// Valid x264 presets, from fastest to slowest.
+pub const FFMPEG_PRESETS: &[&str] = &[
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow",
+];
 
 pub async fn get(pool: &SqlitePool, key: &str) -> ApiResult<Option<String>> {
     let row: Option<(String,)> =
@@ -29,6 +37,19 @@ pub async fn get(pool: &SqlitePool, key: &str) -> ApiResult<Option<String>> {
 
 pub async fn get_i64(pool: &SqlitePool, key: &str) -> ApiResult<Option<i64>> {
     Ok(get(pool, key).await?.and_then(|v| v.parse().ok()))
+}
+
+/// Resolved `(preset, crf)` encoder settings. Values are validated against
+/// the bounded set x264 accepts; invalid stored values fall back to defaults.
+pub async fn ffmpeg_encode_params(pool: &SqlitePool) -> ApiResult<(String, String)> {
+    let preset = get(pool, KEY_FFMPEG_PRESET).await?.unwrap_or_else(|| "veryfast".into());
+    let preset = if FFMPEG_PRESETS.contains(&preset.as_str()) { preset } else { "veryfast".into() };
+    let crf = get(pool, KEY_FFMPEG_CRF).await?
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|v| (0..=51).contains(v))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "22".into());
+    Ok((preset, crf))
 }
 
 pub async fn update_batch(

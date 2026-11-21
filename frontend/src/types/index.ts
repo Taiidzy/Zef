@@ -165,6 +165,8 @@ export interface Settings {
   transcode_max_resolution: number
   playback_mode: 'auto' | 'direct_play' | 'transcode'
   ffmpeg_threads: number | null
+  ffmpeg_preset: string
+  ffmpeg_crf: string
 }
 
 export interface FavoriteItem {
@@ -192,7 +194,7 @@ export interface ImportJob {
   download_id: number
   hash: string | null
   download_name: string
-  status: 'running' | 'done' | 'error'
+  status: 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
   phase: string | null
   /** 'film' | 'series' once the importer has decided. */
   kind: 'film' | 'series' | null
@@ -205,4 +207,34 @@ export interface ImportJob {
   error: string | null
   created_at: string
   updated_at: string
+}
+
+/** A rendition inside a prepared HLS package (original + lower variants). */
+export interface MediaVariant {
+  dir: string
+  label: string
+  height: number | null
+  width: number | null
+  bandwidth: number
+  is_original: boolean
+}
+
+/** A "convert to smaller quality" background job. */
+export interface VariantJob {
+  id: number
+  media_type: 'film' | 'episode'
+  media_id: string
+  height: number
+  status: 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
+  phase: string | null
+  progress: number
+  error: string | null
+  created_at: string
+  updated_at: string
+  /** For episode jobs: the owning series (null for films). */
+  series_id: string | null
+  series_title: string | null
+  season_number: number | null
+  episode_number: number | null
+  duration_seconds: number | null
 }

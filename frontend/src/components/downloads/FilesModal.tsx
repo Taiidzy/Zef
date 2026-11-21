@@ -23,6 +23,7 @@ export default function FilesModal({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
+  /* eslint-disable react/set-state-in-effect */
   useEffect(() => {
     if (!open) return
     setLoaded(false)
@@ -37,6 +38,7 @@ export default function FilesModal({
       .catch((e) => setError(e instanceof Error ? e.message : 'Не удалось получить файлы'))
       .finally(() => setLoaded(true))
   }, [open, hash])
+  /* eslint-enable react/set-state-in-effect */
 
   const totalSize = useMemo(() => files.reduce((a, f) => a + f.size, 0), [files])
   const selectedSize = useMemo(

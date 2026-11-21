@@ -80,11 +80,11 @@ export default function ImportReviewModal({
         const j = await api.get<ImportJob>(`/downloads/jobs/${id}`)
         if (!alive) return
         setJob(j)
-        if (j.status === 'done') {
+        if (j.status === 'completed') {
           await finish(j)
           return
         }
-        if (j.status === 'error') {
+        if (j.status === 'failed') {
           setError(j.error || 'Ошибка импорта')
           setJob(null)
           jobIdRef.current = null

@@ -11,6 +11,7 @@ import {
   FiRotateCcw,
   FiRotateCw,
   FiSettings,
+  FiSun,
   FiSkipForward,
   FiVolume2,
   FiVolumeX,
@@ -48,12 +49,22 @@ export default function Watch() {
   const [full, setFull] = useState(false)
   const [rate, setRate] = useState(1)
   const [showSettings, setShowSettings] = useState(false)
+  const [ambient, setAmbient] = useState(false)
   const [showEps, setShowEps] = useState(false)
   const [ended, setEnded] = useState(false)
   const [controlsVisible, setControlsVisible] = useState(true)
   // Media is not usable until vidstack has loaded it; touching play()/seek/
   // volume before that throws "[vidstack] media not ready".
   const [ready, setReady] = useState(false)
+  // HLS alternative audio / subtitle tracks exposed by the player. They are
+  // populated once the master manifest is parsed; menus stay hidden until then.
+  const [audioTracks, setAudioTracks] = useState<Array<{ id: string; label: string; language: string; track: any }>>([])
+  const [currentAudio, setCurrentAudio] = useState(-1)
+  const [subs, setSubs] = useState<Array<{ id: string; label: string; language: string; track: any }>>([])
+  const [activeSub, setActiveSub] = useState(-1)
+  const [qualities, setQualities] = useState<Array<{ id: string; height: number; bitrate: number }>>([])
+  const [currentQuality, setCurrentQuality] = useState(-1)
+  const [qualityAuto, setQualityAuto] = useState(true)
 
   const startPos = useRef(0)
   const lastSaved = useRef(0)
@@ -108,6 +119,115 @@ export default function Watch() {
     [type, id],
   )
 
+  // Read the HLS track inventory off the player. Both audio and subtitle
+  // groups come from the master playlist; they are stable for the current
+  // media and are refreshed on change events.
+  const readTracks = useCallback((el: any) => {
+    if (!el) return
+    const audio = (el.audioTracks?.toArray?.() ?? []) as any[]
+    if (audio.length) {
+      setAudioTracks(audio.map((a) => ({ id: a.id || '', label: a.label || '', language: a.language || '', track: a })))
+      const sel = el.audioTracks?.selected
+      const idx = sel ? audio.findIndex((a) => a === sel) : -1
+      setCurrentAudio(idx)
+    }
+    const text = (el.textTracks?.toArray?.() ?? []) as any[]
+    const subtitleList = text.filter((t) => t.kind === 'subtitles' || t.kind === 'captions')
+    if (subtitleList.length) {
+      setSubs(subtitleList.map((t) => ({ id: t.id || '', label: t.label || '', language: t.language || '', track: t })))
+      const showing = subtitleList.findIndex((t) => t.mode === 'showing')
+      setActiveSub(showing)
+    }
+    const quals = (el.qualities?.toArray?.() ?? []) as any[]
+    if (quals.length) {
+      setQualities(quals.map((q) => ({ id: q.id || '', height: q.height || 0, bitrate: q.bitrate || 0 })))
+      const sel = el.qualities?.selected
+      const qi = sel ? quals.findIndex((q) => q === sel) : -1
+      setCurrentQuality(qi)
+      try { setQualityAuto(!!el.qualities?.auto) } catch { /* ignore */ }
+    }
+  }, [])
+
+  // Restore saved audio/subtitle preferences once the manifest tracks are
+  // available. Applies once per media (type/id), so an explicit in-session
+  // choice is never overridden while the user keeps watching.
+  const prefApplied = useRef(false)
+  const prevMedia = useRef('')
+  useEffect(() => {
+    const key = `${type}:${id}`
+    if (prevMedia.current !== key) {
+      prevMedia.current = key
+      prefApplied.current = false
+    }
+    if (!ready || prefApplied.current) return
+    if (!audioTracks.length && !subs.length && !qualities.length) return
+    try {
+      const lang = localStorage.getItem('zef_audio_lang')
+      if (lang) {
+        const i = audioTracks.findIndex((a) => a.language === lang || a.label?.toLowerCase().includes(lang))
+        if (i >= 0) playerRef.current?.remoteControl?.changeAudioTrack(i)
+      }
+      const subOn = localStorage.getItem('zef_sub_on')
+      if (subOn === '1') {
+        const subLang = localStorage.getItem('zef_sub_lang')
+        const target = subs.find((s) => s.language === subLang) ?? subs.find((s) => s.track?.default) ?? subs[0]
+        if (target) target.track.setMode('showing')
+      }
+      const qHeight = localStorage.getItem('zef_quality_height')
+      if (qHeight) {
+        const target = parseInt(qHeight, 10)
+        const qi = qualities.findIndex((q) => q.height === target)
+        if (qi >= 0 && currentQuality !== qi) playerRef.current?.remoteControl?.changeQuality(qi)
+      }
+    } catch { /* ignore */ }
+    prefApplied.current = true
+  }, [ready, audioTracks, subs, qualities, currentQuality, type, id])
+
+  const selectAudio = (i: number) => {
+    const el = playerRef.current
+    if (!el) return
+    try {
+      el.remoteControl?.changeAudioTrack(i)
+      setCurrentAudio(i)
+      const tr = audioTracks[i]
+      if (tr) { try { localStorage.setItem('zef_audio_lang', tr.language || '') } catch { /* ignore */ } }
+    } catch { /* ignore */ }
+  }
+
+  const selectSub = (i: number) => {
+    const el = playerRef.current
+    if (!el) return
+    try {
+      if (i < 0) {
+        subs.forEach((s) => { s.track.mode = 'disabled' })
+        setActiveSub(-1)
+        try { localStorage.removeItem('zef_sub_on'); localStorage.removeItem('zef_sub_lang') } catch { /* ignore */ }
+      } else {
+        subs.forEach((s, idx) => { s.track.mode = idx === i ? 'showing' : 'disabled' })
+        setActiveSub(i)
+        try { localStorage.setItem('zef_sub_lang', subs[i].language || ''); localStorage.setItem('zef_sub_on', '1') } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const selectQuality = (i: number) => {
+    const el = playerRef.current
+    if (!el) return
+    try {
+      if (i < 0) {
+        el.remoteControl?.changeQuality(-1)
+        setQualityAuto(true)
+        try { localStorage.removeItem('zef_quality_height') } catch { /* ignore */ }
+      } else {
+        el.remoteControl?.changeQuality(i)
+        setCurrentQuality(i)
+        setQualityAuto(false)
+        const q = qualities[i]
+        if (q) { try { localStorage.setItem('zef_quality_height', String(q.height)) } catch { /* ignore */ } }
+      }
+    } catch { /* ignore */ }
+  }
+
   // Attach player event listeners
   useEffect(() => {
     const el = playerRef.current
@@ -117,6 +237,7 @@ export default function Watch() {
     setReady(false)
     const onLoaded = () => {
       setReady(true)
+      readTracks(el)
       if (!resumeApplied.current && startPos.current > 30) {
         try {
           el.currentTime = startPos.current
@@ -158,6 +279,13 @@ export default function Watch() {
     el.addEventListener('volume-change', onVol)
     el.addEventListener('loaded-metadata', onLoaded)
     el.addEventListener('can-play', onLoaded)
+    const refreshTracks = () => readTracks(el)
+    el.addEventListener('audio-tracks-change', refreshTracks)
+    el.addEventListener('text-tracks-change', refreshTracks)
+    el.addEventListener('audio-track-change', refreshTracks)
+    el.addEventListener('text-track-change', refreshTracks)
+    el.addEventListener('qualities-change', refreshTracks)
+    el.addEventListener('quality-change', refreshTracks)
 
     return () => {
       el.removeEventListener('time-update', onTime)
@@ -168,6 +296,12 @@ export default function Watch() {
       el.removeEventListener('volume-change', onVol)
       el.removeEventListener('loaded-metadata', onLoaded)
       el.removeEventListener('can-play', onLoaded)
+      el.removeEventListener('audio-tracks-change', refreshTracks)
+      el.removeEventListener('text-tracks-change', refreshTracks)
+      el.removeEventListener('audio-track-change', refreshTracks)
+      el.removeEventListener('text-track-change', refreshTracks)
+      el.removeEventListener('qualities-change', refreshTracks)
+      el.removeEventListener('quality-change', refreshTracks)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -276,11 +410,50 @@ export default function Watch() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready])
 
-  // Always play the original media directly (no transcoding / quality
-  // selection). Files are normalized to MP4 at import, so they stream fine.
+  // No canvas, timer, connection or request exists while Ambient Light is
+  // disabled. The controller only receives a compact, smoothed RGB sample.
+  useEffect(() => {
+    if (!ambient || paused || ended) return
+    const host = playerRef.current
+    const video = host?.querySelector('video') as HTMLVideoElement | null
+    if (!video || !video.videoWidth || !video.videoHeight) return
+    const canvas = document.createElement('canvas')
+    canvas.width = 24
+    canvas.height = 14
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return
+    let last: [number, number, number] | null = null
+    let sending = false
+    const tick = () => {
+      if (sending || video.paused || video.ended) return
+      try {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        let r = 0; let g = 0; let b = 0; let n = 0
+        // Ignore the very edge, where letterboxing/subtitle bars dominate.
+        for (let y = 2; y < canvas.height - 2; y++) for (let x = 1; x < canvas.width - 1; x++) {
+          const i = (y * canvas.width + x) * 4
+          r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2]; n++
+        }
+        const raw: [number, number, number] = [Math.round(r / n), Math.round(g / n), Math.round(b / n)]
+        const next: [number, number, number] = last
+          ? [0, 1, 2].map(i => Math.round(last![i] * 0.72 + raw[i] * 0.28)) as [number, number, number]
+          : raw
+        if (last && Math.abs(next[0] - last[0]) + Math.abs(next[1] - last[1]) + Math.abs(next[2] - last[2]) < 10) return
+        last = next; sending = true
+        api.post('/ambient/color', { r: next[0], g: next[1], b: next[2] }).catch(() => {}).finally(() => { sending = false })
+      } catch { /* protected/cross-origin frame or unavailable controller */ }
+    }
+    const timer = window.setInterval(tick, 500)
+    tick()
+    return () => window.clearInterval(timer)
+  }, [ambient, paused, ended, ready, type, id])
+
+  // Import finalises VOD HLS before the item is published. Playback merely
+  // reads these files; it never asks the server to start FFmpeg.
   const { mode: currentMode, src: currentSrc } = {
-    mode: 'video' as Mode,
-    src: `/api/player/file/${type}/${id}`,
+    mode: 'hls' as Mode,
+    src: info?.master_url || '',
   }
 
   if (!info?.direct_play) {
@@ -571,7 +744,7 @@ export default function Watch() {
                       initial={{ opacity: 0, y: 6 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 6 }}
-                      className="absolute bottom-10 right-0 glass-strong rounded-xl p-1.5 min-w-[160px] shadow-xl"
+                      className="absolute bottom-10 right-0 glass-strong rounded-xl p-1.5 min-w-[210px] max-h-[70vh] overflow-y-auto shadow-xl"
                     >
                       <MenuLabel>Скорость</MenuLabel>
                       {[0.5, 1, 1.25, 1.5, 2].map((r) => (
@@ -579,6 +752,52 @@ export default function Watch() {
                           {r}×
                         </MenuRow>
                       ))}
+                      {audioTracks.length > 0 && (
+                        <>
+                          <MenuLabel>Аудио</MenuLabel>
+                          {audioTracks.map((t, i) => (
+                            <MenuRow key={t.id || i} active={currentAudio === i} onClick={() => selectAudio(i)}>
+                              <span className="inline-flex items-center gap-2 min-w-0">
+                                <span className="truncate">{t.label || `Дорожка ${i + 1}`}</span>
+                                {t.language && <span className="text-ink-400 text-[11px] uppercase shrink-0">{t.language}</span>}
+                              </span>
+                            </MenuRow>
+                          ))}
+                        </>
+                      )}
+                      {subs.length > 0 && (
+                        <>
+                          <MenuLabel>Субтитры</MenuLabel>
+                          <MenuRow active={activeSub === -1} onClick={() => selectSub(-1)}>
+                            <span className="text-ink-300">Выкл</span>
+                          </MenuRow>
+                          {subs.map((t, i) => (
+                            <MenuRow key={t.id || i} active={activeSub === i} onClick={() => selectSub(i)}>
+                              <span className="inline-flex items-center gap-2 min-w-0">
+                                <span className="truncate">{t.label || `Субтитры ${i + 1}`}</span>
+                                {t.language && <span className="text-ink-400 text-[11px] uppercase shrink-0">{t.language}</span>}
+                              </span>
+                            </MenuRow>
+                          ))}
+                        </>
+                      )}
+                      {qualities.length > 0 && (
+                        <>
+                          <MenuLabel>Качество</MenuLabel>
+                          <MenuRow active={qualityAuto} onClick={() => selectQuality(-1)}>
+                            <span className="text-ink-300">Авто</span>
+                          </MenuRow>
+                          {qualities.map((q, i) => (
+                            <MenuRow key={q.id || i} active={!qualityAuto && currentQuality === i} onClick={() => selectQuality(i)}>
+                              {q.height ? `${q.height}p` : `Вариант ${i + 1}`}
+                            </MenuRow>
+                          ))}
+                        </>
+                      )}
+                      <MenuLabel>Подсветка</MenuLabel>
+                      <MenuRow active={ambient} onClick={() => setAmbient(v => !v)}>
+                        <span className="inline-flex items-center gap-2"><FiSun size={14} /> {ambient ? 'Включена' : 'Выключена'}</span>
+                      </MenuRow>
                     </motion.div>
                   )}
                 </AnimatePresence>

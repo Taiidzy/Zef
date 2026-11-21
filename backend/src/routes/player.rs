@@ -8,11 +8,11 @@ use crate::services::streaming::{self, QualityOption};
 use crate::services::settings;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -76,9 +76,11 @@ async fn playback_info(
 ) -> ApiResult<Response> {
     let source = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
     let probe = ffprobe::probe(&state.config.ffprobe_path, &source).await?;
-    let runtime = settings::transcoding(&state.pool, &state.config).await?;
-    let qualities = streaming::available_qualities(&probe, runtime.enabled, runtime.max_resolution);
-    let direct_play = qualities.iter().any(|q| q.copy);
+    let prepared = prepared_path(&state, &media_type, &media_id).await?;
+    // A library item is playable only after its import-time VOD package has
+    // been finalised. Legacy rows may still direct-play, but never transcode.
+    let direct_play = prepared.is_some();
+    let qualities = if prepared.is_some() { vec![QualityOption { label: "Original".into(), height: probe.height, copy: true, bandwidth: 5_000_000 }] } else { Vec::new() };
     let playback_mode = settings::get(&state.pool, settings::KEY_PLAYBACK_MODE)
         .await?.unwrap_or_else(|| "auto".into());
 
@@ -96,7 +98,7 @@ async fn playback_info(
         master_url: format!(
             "/api/player/hls/{media_type}/{media_id}/master.m3u8"
         ),
-        transcoding_enabled: runtime.enabled,
+        transcoding_enabled: false,
         direct_play,
         playback_mode,
         title,
@@ -147,26 +149,13 @@ async fn metadata_for(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct PlaylistQuery {
-    #[serde(default)]
-    t: Option<f64>,
-    #[serde(default)]
-    start: Option<f64>,
-}
-
 async fn master_playlist(
     State(state): State<Arc<AppState>>,
     Path((media_type, media_id)): Path<(String, String)>,
-    Query(q): Query<PlaylistQuery>,
 ) -> ApiResult<Response> {
-    let source = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
-    let probe = ffprobe::probe(&state.config.ffprobe_path, &source).await?;
-    let runtime = settings::transcoding(&state.pool, &state.config).await?;
-    let qualities = streaming::available_qualities(&probe, runtime.enabled, runtime.max_resolution);
-
-    let t = q.t.or(q.start).unwrap_or(0.0);
-    let body = build_master(&media_type, &media_id, &qualities, t);
+    let Some(path) = prepared_path(&state, &media_type, &media_id).await? else { return Err(ApiError::bad_request("This legacy item has no prepared HLS package; reimport it")); };
+    let raw = tokio::fs::read_to_string(path.join("index.m3u8")).await?;
+    let body = raw;
 
     Ok((
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
@@ -175,61 +164,14 @@ async fn master_playlist(
         .into_response())
 }
 
-fn build_master(media_type: &str, media_id: &str, qualities: &[QualityOption], t: f64) -> String {
-    let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
-    for q in qualities {
-        let height = q.height.unwrap_or(720);
-        let width = (height as u64 * 16 / 9).max(1);
-        let target = if q.copy { "original" } else { &q.label };
-        s.push_str(&format!(
-            "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{},NAME=\"{}\"\n",
-            q.bandwidth, width, height, q.label
-        ));
-        s.push_str(&format!(
-            "/api/player/hls/{media_type}/{media_id}/{target}/index.m3u8?start={t:.2}\n"
-        ));
-    }
-    s
-}
-
 async fn variant_playlist(
     State(state): State<Arc<AppState>>,
     Path((media_type, media_id, target)): Path<(String, String, String)>,
-    Query(q): Query<PlaylistQuery>,
 ) -> ApiResult<Response> {
-    let source = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
-    let probe = ffprobe::probe(&state.config.ffprobe_path, &source).await?;
-    let runtime = settings::transcoding(&state.pool, &state.config).await?;
-    if !runtime.enabled {
-        return Err(ApiError::bad_request("Transcoding is disabled; this file is not browser-compatible"));
-    }
-    let qualities = streaming::available_qualities(&probe, true, runtime.max_resolution);
-
-    let offset = q.start.or(q.t).unwrap_or(0.0);
-
-    let (copy, height) = if target == "original" {
-        let orig = qualities.iter().find(|q| q.copy);
-        match orig {
-            Some(o) => (true, o.height),
-            None => return Err(ApiError::bad_request("Original stream not available")),
-        }
-    } else {
-        let opt = qualities.iter().find(|q| !q.copy && q.label == target);
-        match opt {
-            Some(o) => (false, o.height),
-            None => return Err(ApiError::bad_request("Unknown quality")),
-        }
-    };
-
-    let key = streaming::media_key(&media_type, &media_id);
-    let dir = state
-        .transcode
-        .ensure_variant(&source, &key, &target, height, copy, offset)
-        .await?;
-
-    let playlist_path = dir.join("index.m3u8");
-    // ffmpeg writes the playlist shortly after starting; wait for it.
-    let body = wait_for_playlist(&playlist_path).await?;
+    let Some(dir) = prepared_path(&state, &media_type, &media_id).await? else { return Err(ApiError::NotFound); };
+    if target.contains("..") || target.contains('/') { return Err(ApiError::bad_request("Invalid HLS target")); }
+    let raw = tokio::fs::read_to_string(dir.join(&target).join("index.m3u8")).await?;
+    let body = raw;
 
     Ok((
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
@@ -247,38 +189,27 @@ async fn segment_file(
     if segment.contains("..") || segment.contains('/') {
         return Err(ApiError::bad_request("Invalid segment"));
     }
-    let key = streaming::media_key(&media_type, &media_id);
-    let dir = state.transcode.quality_dir_public(&key, &target);
-    let path = dir.join(&segment);
+    let Some(dir) = prepared_path(&state, &media_type, &media_id).await? else { return Err(ApiError::NotFound); };
+    if target.contains("..") || target.contains('/') { return Err(ApiError::bad_request("Invalid HLS target")); }
+    let path = dir.join(&target).join(&segment);
     if !path.exists() {
         return Err(ApiError::NotFound);
     }
     let body = tokio::fs::read(&path).await?;
     let ctype = if segment.ends_with(".ts") {
         "video/mp2t"
+    } else if segment.ends_with(".vtt") {
+        "text/vtt"
     } else {
         "application/octet-stream"
     };
     Ok(([(header::CONTENT_TYPE, ctype)], body).into_response())
 }
 
-async fn wait_for_playlist(
-    playlist_path: &std::path::Path,
-) -> ApiResult<std::vec::Vec<u8>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Ok(bytes) = tokio::fs::read(playlist_path).await {
-            if !bytes.is_empty() {
-                return Ok(bytes);
-            }
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(ApiError::External(
-                "transcode did not produce output".into(),
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
+async fn prepared_path(state: &Arc<AppState>, media_type: &str, media_id: &str) -> ApiResult<Option<std::path::PathBuf>> {
+    let path: Option<String> = sqlx::query_scalar("SELECT hls_path FROM prepared_media WHERE media_type = ?1 AND media_id = ?2")
+        .bind(media_type).bind(media_id).fetch_optional(&state.pool).await?;
+    Ok(path.map(|p| state.data_dir.join(p)).filter(|p| p.join("index.m3u8").is_file()))
 }
 
 fn content_type_for(path: &std::path::Path) -> &'static str {

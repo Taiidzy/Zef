@@ -42,7 +42,7 @@ async function request<T>(path: string, opts: Options = {}): Promise<T> {
   const h: Record<string, string> = { ...headers }
 
   let payload: BodyInit | undefined
-  if (body instanceof FormData) {
+  if (body instanceof FormData || body instanceof Blob) {
     payload = body
   } else if (body !== undefined) {
     h['Content-Type'] = 'application/json'

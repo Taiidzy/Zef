@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { motion, AnimatePresence } from 'motion/react'
-import { FiClock, FiEdit, FiPlay, FiTrash2 } from 'react-icons/fi'
+import { FiClock, FiEdit, FiPlay, FiSettings, FiTrash2 } from 'react-icons/fi'
 import { useApi } from '../hooks/useApi'
 import { api } from '../services/api'
 import { useAuth } from '../features/auth/AuthContext'
 import type { EpisodeL, SeriesDetail, WatchProgress } from '../types'
 import { Button, Chip, ConfirmDialog, EmptyState, Poster, ProgressBar, Skeleton } from '../components/ui'
 import EditMediaModal from '../components/content/EditMediaModal'
+import ConvertModal from '../components/media/ConvertModal'
 
 function fmtDuration(sec: number | null | undefined) {
   if (!sec) return ''
@@ -23,12 +24,13 @@ export default function SeriesDetailPage() {
 
   const [seasonIdx, setSeasonIdx] = useState(0)
   const [editOpen, setEditOpen] = useState(false)
+  const [convertOpen, setConvertOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [progressMap, setProgressMap] = useState<Record<string, WatchProgress | null>>({})
 
   const s = series.data
-  const seasons = s?.seasons || []
+  const seasons = useMemo(() => s?.seasons ?? [], [s])
   const activeSeason = seasons[Math.min(seasonIdx, Math.max(seasons.length - 1, 0))] || seasons[0]
   const episodes = activeSeason?.episodes || []
 
@@ -74,7 +76,7 @@ export default function SeriesDetailPage() {
       }
     }
     return best?.ep ?? null
-  }, [s, progressMap])
+  }, [seasons, progressMap])
 
   if (series.loading) {
     return (
@@ -164,6 +166,9 @@ export default function SeriesDetailPage() {
                     <FiPlay size={19} /> Смотреть
                   </Button>
                 )}
+                <Button variant="outline" size="lg" onClick={() => setConvertOpen(true)}>
+                  <FiSettings size={18} /> Конвертировать
+                </Button>
               </div>
 
               {user?.role === 'admin' && (
@@ -260,6 +265,13 @@ export default function SeriesDetailPage() {
         initial={{ title: s.title, description: s.description || '', year: s.year, posterUrl: s.poster_url, backdropUrl: s.backdrop_url }}
         onClose={() => setEditOpen(false)}
         onSaved={() => series.reload()}
+      />
+
+      <ConvertModal
+        open={convertOpen}
+        mediaType="series"
+        mediaId={s.id}
+        onClose={() => setConvertOpen(false)}
       />
 
       <ConfirmDialog

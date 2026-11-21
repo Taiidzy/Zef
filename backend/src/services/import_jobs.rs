@@ -12,7 +12,95 @@ use crate::services::media::importer::{self, ForceKind, ProgressHandle};
 use crate::state::AppState;
 use serde::Serialize;
 use sqlx::SqlitePool;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use tokio::sync::Semaphore;
+use tokio::sync::broadcast;
+
+/// In-process fan-out for durable import-job changes. The database remains
+/// authoritative; consumers reload after reconnect or a lagged notification.
+#[derive(Clone)]
+pub struct TaskEvents(broadcast::Sender<i64>);
+
+impl TaskEvents {
+    pub fn new() -> Self { let (tx, _) = broadcast::channel(256); Self(tx) }
+    pub fn subscribe(&self) -> broadcast::Receiver<i64> { self.0.subscribe() }
+    pub fn changed(&self, id: i64) { let _ = self.0.send(id); }
+}
+
+/// Lifetime-bound process ownership. A process group is registered only while
+/// its owning Tokio Child exists, so task controls never discover a PID by
+/// name and cannot target a recycled PID.
+#[derive(Clone, Default)]
+pub struct TaskProcesses(Arc<Mutex<HashMap<i64, Arc<TaskControl>>>>);
+
+pub struct TaskControl {
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+    pgid: Mutex<Option<u32>>,
+    changed: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
+}
+
+impl TaskProcesses {
+    pub fn begin(&self, id: i64) -> Arc<TaskControl> {
+        let control = Arc::new(TaskControl { paused: AtomicBool::new(false), cancelled: AtomicBool::new(false), pgid: Mutex::new(None), changed: tokio::sync::Notify::new(), finished: tokio::sync::Notify::new() });
+        self.0.lock().expect("task process mutex").insert(id, control.clone());
+        control
+    }
+    pub fn get(&self, id: i64) -> Option<Arc<TaskControl>> { self.0.lock().ok()?.get(&id).cloned() }
+    pub fn finish(&self, id: i64) { if let Some(control) = self.0.lock().expect("task process mutex").remove(&id) { control.finished.notify_waiters(); } }
+}
+
+impl TaskControl {
+    pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+    pub async fn wait_ready(&self) -> ApiResult<()> {
+        while self.paused.load(Ordering::Acquire) {
+            self.changed.notified().await;
+        }
+        if self.cancelled() { Err(ApiError::bad_request("Task cancelled")) } else { Ok(()) }
+    }
+    pub fn attach(&self, pid: u32) { *self.pgid.lock().expect("task pgid mutex") = Some(pid); }
+    pub fn detach(&self) { *self.pgid.lock().expect("task pgid mutex") = None; }
+    pub fn pause(&self) -> ApiResult<()> {
+        self.paused.store(true, Ordering::Release);
+        self.signal(libc::SIGSTOP)
+    }
+    pub fn resume(&self) -> ApiResult<()> {
+        self.paused.store(false, Ordering::Release);
+        self.signal(libc::SIGCONT)?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+    pub fn cancel(&self) -> ApiResult<()> {
+        self.cancelled.store(true, Ordering::Release);
+        let result = self.signal(libc::SIGTERM);
+        self.changed.notify_waiters();
+        result
+    }
+    #[cfg(unix)]
+    fn signal(&self, signal: libc::c_int) -> ApiResult<()> {
+        if let Some(pgid) = *self.pgid.lock().expect("task pgid mutex") {
+            // Negative PID targets only the dedicated process group created
+            // below; no broad name-based signalling is used.
+            let rc = unsafe { libc::kill(-(pgid as libc::pid_t), signal) };
+            if rc != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ESRCH) { return Err(ApiError::External(format!("task signal failed: {e}"))); }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fn signal(&self, _signal: libc::c_int) -> ApiResult<()> { Ok(()) }
+}
+
+// Import preparation is intentionally conservative on small servers. A
+// permit spans probe/copy/FFmpeg preparation, so two imports cannot cause
+// concurrent encodes even when several users submit work at once.
+static IMPORT_PERMIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 #[derive(Debug, Serialize)]
 pub struct ImportJobView {
@@ -33,6 +121,11 @@ pub struct ImportJobView {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+pub async fn emit(pool: &SqlitePool, events: &TaskEvents, id: i64) {
+    // Verify the row after its write has committed before announcing it.
+    if get_job(pool, id).await.is_ok() { events.changed(id); }
 }
 
 fn row_to_view(row: sqlx::sqlite::SqliteRow) -> ImportJobView {
@@ -78,16 +171,23 @@ pub async fn start_import(
         .await?;
     let Some(dl) = dl else { return Err(ApiError::NotFound) };
 
-    let res = sqlx::query("INSERT INTO import_jobs (download_id, status) VALUES (?1, 'running')")
+    let res = sqlx::query("INSERT INTO import_jobs (download_id, status, phase) VALUES (?1, 'queued', 'queued')")
         .bind(dl.id)
         .execute(&state.pool)
         .await?;
     let job_id = res.last_insert_rowid();
+    emit(&state.pool, &state.task_events, job_id).await;
 
+    let control = state.task_processes.begin(job_id);
     let st = state.clone();
     let download_id = dl.id;
     tokio::spawn(async move {
-        let handle = ProgressHandle { pool: st.pool.clone(), job_id };
+        let permit = match IMPORT_PERMIT.clone().acquire_owned().await { Ok(p) => p, Err(_) => return };
+        if control.wait_ready().await.is_err() { state_cancelled(&st, job_id).await; st.task_processes.finish(job_id); return; }
+        let _ = sqlx::query("UPDATE import_jobs SET status='running', phase='validating', updated_at=datetime('now') WHERE id=?1 AND status='queued'")
+            .bind(job_id).execute(&st.pool).await;
+        emit(&st.pool, &st.task_events, job_id).await;
+        let handle = ProgressHandle { pool: st.pool.clone(), job_id, events: Some(st.task_events.clone()), control: Some(control.clone()) };
         let result = importer::import_download(
             &st.pool,
             &st.data_dir,
@@ -100,13 +200,15 @@ pub async fn start_import(
             Some(&handle),
         )
         .await;
-        match result {
+        if control.cancelled() {
+            state_cancelled(&st, job_id).await;
+        } else { match result {
             Ok(outcome) => {
                 let film_ids = serde_json::to_string(&outcome.film_ids).unwrap_or_else(|_| "[]".into());
                 let series_ids = serde_json::to_string(&outcome.series_ids).unwrap_or_else(|_| "[]".into());
                 let _ = sqlx::query(
                     "UPDATE import_jobs
-                     SET status = 'done', error = NULL, film_ids = ?1, series_ids = ?2,
+                     SET status = 'completed', phase = 'completed', error = NULL, film_ids = ?1, series_ids = ?2,
                          updated_at = datetime('now')
                      WHERE id = ?3",
                 )
@@ -115,20 +217,30 @@ pub async fn start_import(
                 .bind(job_id)
                 .execute(&st.pool)
                 .await;
+                emit(&st.pool, &st.task_events, job_id).await;
             }
             Err(e) => {
                 let _ = sqlx::query(
-                    "UPDATE import_jobs SET status = 'error', error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    "UPDATE import_jobs SET status = 'failed', phase = 'failed', error = ?1, updated_at = datetime('now') WHERE id = ?2",
                 )
                 .bind(e.to_string())
                 .bind(job_id)
                 .execute(&st.pool)
                 .await;
+                emit(&st.pool, &st.task_events, job_id).await;
             }
-        }
+        }}
+        st.task_processes.finish(job_id);
+        drop(permit);
     });
 
     Ok(job_id)
+}
+
+async fn state_cancelled(state: &AppState, job_id: i64) {
+    let _ = sqlx::query("UPDATE import_jobs SET status='cancelled', phase='cancelled', error=NULL, updated_at=datetime('now') WHERE id=?1")
+        .bind(job_id).execute(&state.pool).await;
+    emit(&state.pool, &state.task_events, job_id).await;
 }
 
 pub async fn get_job(pool: &SqlitePool, id: i64) -> ApiResult<ImportJobView> {
@@ -154,11 +266,27 @@ pub async fn active_jobs(pool: &SqlitePool) -> ApiResult<Vec<ImportJobView>> {
                 ij.status, ij.phase, ij.kind, ij.total_files, ij.files_done, ij.current_file,
                 ij.film_ids, ij.series_ids, ij.error, ij.created_at, ij.updated_at
          FROM import_jobs ij LEFT JOIN downloads d ON d.id = ij.download_id
-         WHERE ij.status = 'running' ORDER BY ij.created_at DESC",
+         WHERE ij.status IN ('queued', 'running') ORDER BY ij.created_at DESC",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(row_to_view).collect())
+}
+
+pub async fn list_jobs(pool: &SqlitePool) -> ApiResult<Vec<ImportJobView>> {
+    let rows = sqlx::query(
+        "SELECT ij.id, ij.download_id, d.hash, d.name, ij.status, ij.phase, ij.kind, ij.total_files, ij.files_done, ij.current_file, ij.film_ids, ij.series_ids, ij.error, ij.created_at, ij.updated_at
+         FROM import_jobs ij LEFT JOIN downloads d ON d.id = ij.download_id ORDER BY ij.updated_at DESC LIMIT 200",
+    ).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(row_to_view).collect())
+}
+
+/// A process restart cannot resume a child FFmpeg safely. Mark stale active
+/// work explicitly instead of leaving it displayed as perpetually running.
+pub async fn recover_after_restart(pool: &SqlitePool) -> ApiResult<()> {
+    sqlx::query("UPDATE import_jobs SET status='failed', phase='interrupted', error='Interrupted by backend restart; source was retained and can be imported again', updated_at=datetime('now') WHERE status IN ('queued','running','paused')")
+        .execute(pool).await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -42,26 +42,27 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(e) = services::import_jobs::recover_after_restart(&pool).await {
+        tracing::warn!("could not recover stale import jobs: {e}");
+    }
+    if let Err(e) = services::variants::recover_after_restart(&pool).await {
+        tracing::warn!("could not recover stale variant jobs: {e}");
+    }
 
     let data_dir = config.data_dir.clone();
 
     let qb = services::torrent::QbClient::new(pool.clone(), Arc::new(config.clone()));
-    let transcode = Arc::new(services::transcoding::TranscodeManager::new(
-        &config,
-        pool.clone(),
-        data_dir.clone(),
-    ));
 
     let state = Arc::new(state::AppState {
         config,
         pool: pool.clone(),
         data_dir,
         qb,
-        transcode: transcode.clone(),
+        task_events: services::import_jobs::TaskEvents::new(),
+        task_processes: services::import_jobs::TaskProcesses::default(),
     });
 
     // Background maintenance tasks.
-    spawn_cleanup(transcode.clone());
     spawn_sync(state.clone());
     spawn_download_cleanup(state.clone());
 
@@ -78,13 +79,13 @@ async fn main() {
     tracing::info!("Zef listening on http://{addr}");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state.clone()))
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
 }
 
 fn ensure_data_dirs(data_dir: &std::path::Path) -> std::io::Result<()> {
-    for sub in ["db", "films", "serials", "downloads", "posters", "logs", "cache/transcoding"] {
+    for sub in ["db", "films", "serials", "downloads", "uploads", "posters", "logs"] {
         std::fs::create_dir_all(data_dir.join(sub))?;
     }
     // Fail at startup instead of accepting imports that will later vanish.
@@ -92,16 +93,6 @@ fn ensure_data_dirs(data_dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(&probe, b"ok")?;
     std::fs::remove_file(probe)?;
     Ok(())
-}
-
-fn spawn_cleanup(transcode: Arc<services::transcoding::TranscodeManager>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-        loop {
-            interval.tick().await;
-            transcode.cleanup().await;
-        }
-    });
 }
 
 fn spawn_sync(state: Arc<state::AppState>) {
@@ -128,7 +119,7 @@ fn spawn_download_cleanup(state: Arc<state::AppState>) {
     });
 }
 
-async fn shutdown_signal(state: Arc<state::AppState>) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.expect("ctrl_c handler");
     };
@@ -149,6 +140,5 @@ async fn shutdown_signal(state: Arc<state::AppState>) {
         _ = terminate => {},
     }
 
-    tracing::info!("shutting down, killing transcode processes");
-    state.transcode.shutdown().await;
+    tracing::info!("shutting down");
 }

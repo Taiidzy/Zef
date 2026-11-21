@@ -176,9 +176,11 @@ async fn job_status(
 
 async fn jobs_list(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<JobsQuery>,
 ) -> ApiResult<Json<Vec<crate::services::import_jobs::ImportJobView>>> {
-    Ok(Json(crate::services::import_jobs::active_jobs(&state.pool).await?))
+    Ok(Json(if q.all.unwrap_or(false) { crate::services::import_jobs::list_jobs(&state.pool).await? } else { crate::services::import_jobs::active_jobs(&state.pool).await? }))
 }
+#[derive(Deserialize)] struct JobsQuery { all: Option<bool> }
 
 /// Manual "delete now": removes the torrent and its files from qBittorrent
 /// right away (guards: added by Zef and successfully imported).

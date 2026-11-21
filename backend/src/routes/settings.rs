@@ -42,6 +42,7 @@ async fn get_settings(
         .await?;
     let qb_path_map = settings_svc::qb_path_map(&state.pool).await?;
     let import_cleanup_days = settings_svc::import_cleanup_days(&state.pool).await?;
+    let (ffmpeg_preset, ffmpeg_crf) = settings_svc::ffmpeg_encode_params(&state.pool).await?;
 
     let qb_has_password = settings_svc::get(&state.pool, settings_svc::KEY_QB_PASSWORD)
         .await?
@@ -60,6 +61,8 @@ async fn get_settings(
         "ffmpeg_threads": ffmpeg_threads,
         "qb_path_map": qb_path_map,
         "import_cleanup_days": import_cleanup_days,
+        "ffmpeg_preset": ffmpeg_preset,
+        "ffmpeg_crf": ffmpeg_crf,
     })))
 }
 
@@ -77,6 +80,8 @@ struct UpdateSettingsPayload {
     qb_path_map: Option<String>,
     /// Days to keep imported downloads; 0 disables auto-cleanup.
     import_cleanup_days: Option<i64>,
+    ffmpeg_crf: Option<String>,
+    ffmpeg_preset: Option<String>,
 }
 
 async fn update_settings(
@@ -137,6 +142,20 @@ async fn update_settings(
             updates.insert(settings_svc::KEY_IMPORT_CLEANUP_DAYS.to_string(), v.to_string());
         } else {
             return Err(ApiError::bad_request("Retention must be between 0 and 365 days"));
+        }
+    }
+    if let Some(v) = req.ffmpeg_crf {
+        if v.trim().parse::<u8>().map(|n| (0..=51).contains(&n)).unwrap_or(false) {
+            updates.insert(settings_svc::KEY_FFMPEG_CRF.to_string(), v.trim().to_string());
+        } else {
+            return Err(ApiError::bad_request("CRF must be between 0 and 51"));
+        }
+    }
+    if let Some(v) = req.ffmpeg_preset {
+        if settings_svc::FFMPEG_PRESETS.contains(&v.trim()) {
+            updates.insert(settings_svc::KEY_FFMPEG_PRESET.to_string(), v.trim().to_string());
+        } else {
+            return Err(ApiError::bad_request("Unsupported FFmpeg preset"));
         }
     }
 

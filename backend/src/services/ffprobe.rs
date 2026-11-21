@@ -6,6 +6,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamInfo {
     #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
     pub codec_name: Option<String>,
     #[serde(default)]
     pub codec_type: String,
@@ -13,6 +15,29 @@ pub struct StreamInfo {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub level: Option<u32>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
+    #[serde(default)]
+    pub bits_per_raw_sample: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub r_frame_rate: Option<String>,
+    #[serde(default)]
+    pub tags: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub disposition: Option<Disposition>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Disposition {
+    #[serde(default)] pub default: i32,
+    #[serde(default)] pub forced: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +64,9 @@ pub struct MediaProbe {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub container: Option<String>,
+    /// Full stream inventory. Import decisions must never be based on a file
+    /// extension or only the first audio stream.
+    pub streams: Vec<StreamInfo>,
 }
 
 pub async fn probe(ffprobe: &str, path: &std::path::Path) -> ApiResult<MediaProbe> {
@@ -76,5 +104,12 @@ pub async fn probe(ffprobe: &str, path: &std::path::Path) -> ApiResult<MediaProb
         video_codec: video.and_then(|v| v.codec_name.clone()),
         audio_codec: audio.and_then(|a| a.codec_name.clone()),
         container: parsed.format.as_ref().and_then(|f| f.format_name.clone()),
+        streams: parsed.streams,
     })
+}
+
+impl MediaProbe {
+    pub fn videos(&self) -> impl Iterator<Item = &StreamInfo> { self.streams.iter().filter(|s| s.codec_type == "video") }
+    pub fn audios(&self) -> impl Iterator<Item = &StreamInfo> { self.streams.iter().filter(|s| s.codec_type == "audio") }
+    pub fn subtitles(&self) -> impl Iterator<Item = &StreamInfo> { self.streams.iter().filter(|s| s.codec_type == "subtitle") }
 }

@@ -8,6 +8,7 @@ import {
   FiLogOut,
   FiSettings,
   FiTv,
+  FiList,
 } from 'react-icons/fi'
 import { useAuth } from '../../features/auth/AuthContext'
 import { Avatar } from '../ui'
@@ -21,6 +22,7 @@ const LIB_NAV = [
 const MEDIA_NAV = [
   { to: '/continue', label: 'Продолжить просмотр', icon: FiClock },
   { to: '/downloads', label: 'Загрузки', icon: FiDownload },
+  { to: '/tasks', label: 'Задачи', icon: FiList },
 ]
 
 function NavItems({

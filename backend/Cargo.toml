@@ -12,6 +12,7 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 dotenvy = "0.15.7"
 futures = "0.3.34"
+libc = "0.2"
 password-hash = "0.6"
 percent-encoding = "2.3.2"
 rand = "0.8"

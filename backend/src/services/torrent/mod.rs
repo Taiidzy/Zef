@@ -628,6 +628,8 @@ mod tests {
             transcode_max_resolution: 1080,
             ffmpeg_path: "ffmpeg".into(),
             ffprobe_path: "ffprobe".into(),
+            rgb_controller_url: None,
+            rgb_controller_token: None,
         });
 
         let client = QbClient::new(pool, config);

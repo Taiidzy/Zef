@@ -276,11 +276,8 @@ mod tests {
             pool: pool.clone(),
             data_dir: std::path::PathBuf::from("/nonexistent"),
             qb,
-            transcode: std::sync::Arc::new(crate::services::transcoding::TranscodeManager::new(
-                &crate::config::Config::from_env(),
-                pool.clone(),
-                std::path::PathBuf::from("/nonexistent"),
-            )),
+            task_events: crate::services::import_jobs::TaskEvents::new(),
+            task_processes: crate::services::import_jobs::TaskProcesses::default(),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");
@@ -304,11 +301,8 @@ mod tests {
             pool: pool.clone(),
             data_dir: std::path::PathBuf::from("/nonexistent"),
             qb,
-            transcode: std::sync::Arc::new(crate::services::transcoding::TranscodeManager::new(
-                &crate::config::Config::from_env(),
-                pool.clone(),
-                std::path::PathBuf::from("/nonexistent"),
-            )),
+            task_events: crate::services::import_jobs::TaskEvents::new(),
+            task_processes: crate::services::import_jobs::TaskProcesses::default(),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");

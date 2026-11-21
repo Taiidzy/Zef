@@ -21,6 +21,7 @@ import { fmtBytes, fmtEta, fmtRate } from '../services/format'
 import AddTorrentModal from '../components/downloads/AddTorrentModal'
 import FilesModal from '../components/downloads/FilesModal'
 import ImportReviewModal from '../components/downloads/ImportReviewModal'
+import UploadModal from '../components/downloads/UploadModal'
 
 type Filter = 'all' | 'downloading' | 'seeding' | 'paused' | 'completed' | 'error'
 type SortKey = 'recent' | 'progress' | 'size' | 'speed'
@@ -87,6 +88,7 @@ export default function Downloads() {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortKey>('recent')
   const [addOpen, setAddOpen] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
   const [filesFor, setFilesFor] = useState<Download | null>(null)
   const [importFor, setImportFor] = useState<Download | null>(null)
   const [deleteFor, setDeleteFor] = useState<Download | null>(null)
@@ -177,6 +179,9 @@ export default function Downloads() {
           <Button variant="ghost" onClick={reload}>
             <FiRefreshCw className={refreshing ? 'animate-spin' : ''} size={15} />
             Обновить
+          </Button>
+          <Button variant="outline" onClick={() => setUploadOpen(true)}>
+            <FiUpload size={17} /> С устройства
           </Button>
           <Button variant="primary" onClick={() => setAddOpen(true)}>
             <FiPlus size={17} /> Добавить
@@ -370,6 +375,8 @@ export default function Downloads() {
       )}
 
       <AddTorrentModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={reload} />
+
+      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUploaded={reload} />
 
       {filesFor?.hash && (
         <FilesModal

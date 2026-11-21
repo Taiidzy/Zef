@@ -40,9 +40,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  /* eslint-disable react/set-state-in-effect */
   useEffect(() => {
     refresh()
   }, [refresh])
+  /* eslint-enable react/set-state-in-effect */
 
   const login = useCallback(async (username: string, password: string) => {
     const res = await api.post<{ user: PublicUser; csrf: string }>('/auth/login', {
@@ -72,6 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 }
 
+// oxlint-disable-next-line react/only-export-components
 export function useAuth() {
   const ctx = useContext(AuthContext)
   if (!ctx) throw new Error('useAuth must be used within AuthProvider')

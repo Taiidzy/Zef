@@ -5,6 +5,6 @@ pub mod storage;
 pub mod ffprobe;
 pub mod paths;
 pub mod torrent;
-pub mod transcoding;
+pub mod variants;
 pub mod media;
 pub mod streaming;

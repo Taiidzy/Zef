@@ -261,6 +261,7 @@ function QbTab() {
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(false)
 
+  /* eslint-disable react/set-state-in-effect */
   useEffect(() => {
     if (!data) return
     setUrl(data.qb_url)
@@ -269,6 +270,7 @@ function QbTab() {
     setPathMap(data.qb_path_map ?? '')
     setCleanupDays(String(data.import_cleanup_days ?? 0))
   }, [data])
+  /* eslint-enable react/set-state-in-effect */
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
@@ -359,10 +361,13 @@ function MediaTab() {
   const [enabled, setEnabled] = useState(true)
   const [resolution, setResolution] = useState('1080')
   const [mode, setMode] = useState<SettingsType['playback_mode']>('auto')
+  const [preset, setPreset] = useState('veryfast')
+  const [crf, setCrf] = useState('22')
   const [msg, setMsg] = useState('')
   const [cleaning, setCleaning] = useState(false)
   const [cleanMsg, setCleanMsg] = useState('')
 
+  /* eslint-disable react/set-state-in-effect */
   useEffect(() => {
     if (!data) return
     setConcurrent(String(data.transcode_max_concurrent))
@@ -370,7 +375,10 @@ function MediaTab() {
     setEnabled(data.transcoding_enabled)
     setResolution(String(data.transcode_max_resolution))
     setMode(data.playback_mode)
+    setPreset(data.ffmpeg_preset || 'veryfast')
+    setCrf(data.ffmpeg_crf || '22')
   }, [data])
+  /* eslint-enable react/set-state-in-effect */
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
@@ -382,6 +390,8 @@ function MediaTab() {
         transcoding_enabled: enabled,
         transcode_max_resolution: Number(resolution),
         playback_mode: mode,
+        ffmpeg_preset: preset,
+        ffmpeg_crf: crf,
       })
       setMsg('Настройки сохранены и сразу применяются к новым запускам плеера.')
       reload()
@@ -438,6 +448,18 @@ function MediaTab() {
           <div>
             <label className="field-label">Потоки FFmpeg (необязательно)</label>
             <input className="field" type="number" min={1} value={threads} onChange={(e) => setThreads(e.target.value)} />
+          </div>
+          <div>
+            <label className="field-label">Пресет x264</label>
+            <select className="field" value={preset} onChange={(e) => setPreset(e.target.value)}>
+              {['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'].map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="field-label">CRF (0–51)</label>
+            <input className="field" type="number" min={0} max={51} value={crf} onChange={(e) => setCrf(e.target.value)} />
           </div>
         </div>
 

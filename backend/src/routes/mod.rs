@@ -12,6 +12,7 @@ use axum::Router;
 use std::sync::Arc;
 
 pub(crate) mod auth;
+pub(crate) mod ambient;
 pub(crate) mod downloads;
 pub(crate) mod favorites;
 pub(crate) mod films;
@@ -20,7 +21,10 @@ pub(crate) mod player;
 pub(crate) mod serials;
 pub(crate) mod settings;
 pub(crate) mod system;
+pub(crate) mod tasks;
 pub(crate) mod users;
+pub(crate) mod uploads;
+pub(crate) mod variants;
 pub(crate) mod watch;
 
 const PUBLIC_POST_PATHS: &[&str] = &[
@@ -91,12 +95,16 @@ async fn require_session(
 pub fn build_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let api = Router::new()
         .nest("/api/auth", auth::router())
+        .nest("/api/ambient", ambient::router())
         .nest("/api/users", users::router())
         .nest("/api/films", films::router())
         .nest("/api/serials", serials::router())
         .nest("/api/favorites", favorites::router())
         .nest("/api/watch", watch::router())
         .nest("/api/downloads", downloads::router())
+        .nest("/api/uploads", uploads::router())
+        .nest("/api/tasks", tasks::router())
+        .nest("/api/variants", variants::router())
         .nest("/api/player", player::router())
         .nest("/api/settings", settings::router())
         .nest("/api/system", system::router())

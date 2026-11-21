@@ -16,6 +16,7 @@ const Downloads = lazy(() => import('./pages/Downloads'))
 const Settings = lazy(() => import('./pages/Settings'))
 const ContinueWatching = lazy(() => import('./pages/ContinueWatching'))
 const Search = lazy(() => import('./pages/Search'))
+const Tasks = lazy(() => import('./pages/Tasks'))
 const NotFound = lazy(() => import('./pages/NotFound'))
 
 function RequireAuth() {
@@ -44,6 +45,7 @@ export default function App() {
                 <Route path="/serials" element={<Serials />} />
                 <Route path="/serials/:id" element={<SeriesDetail />} />
                 <Route path="/downloads" element={<Downloads />} />
+                <Route path="/tasks" element={<Tasks />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/continue" element={<ContinueWatching />} />
                 <Route path="/search" element={<Search />} />
