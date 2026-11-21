@@ -43,6 +43,7 @@ async fn get_settings(
     let qb_path_map = settings_svc::qb_path_map(&state.pool).await?;
     let import_cleanup_days = settings_svc::import_cleanup_days(&state.pool).await?;
     let (ffmpeg_preset, ffmpeg_crf) = settings_svc::ffmpeg_encode_params(&state.pool).await?;
+    let (rgb_url, rgb_token) = settings_svc::rgb_credentials(&state.pool, &state.config).await?;
 
     let qb_has_password = settings_svc::get(&state.pool, settings_svc::KEY_QB_PASSWORD)
         .await?
@@ -63,6 +64,8 @@ async fn get_settings(
         "import_cleanup_days": import_cleanup_days,
         "ffmpeg_preset": ffmpeg_preset,
         "ffmpeg_crf": ffmpeg_crf,
+        "rgb_url": rgb_url,
+        "rgb_has_token": rgb_token.is_some(),
     })))
 }
 
@@ -82,6 +85,10 @@ struct UpdateSettingsPayload {
     import_cleanup_days: Option<i64>,
     ffmpeg_crf: Option<String>,
     ffmpeg_preset: Option<String>,
+    /// RGB Controller URL (empty clears the stored override).
+    rgb_url: Option<String>,
+    /// RGB Controller bearer token (write-only; never returned).
+    rgb_token: Option<String>,
 }
 
 async fn update_settings(
@@ -156,6 +163,16 @@ async fn update_settings(
             updates.insert(settings_svc::KEY_FFMPEG_PRESET.to_string(), v.trim().to_string());
         } else {
             return Err(ApiError::bad_request("Unsupported FFmpeg preset"));
+        }
+    }
+    if let Some(v) = req.rgb_url {
+        updates.insert(settings_svc::KEY_RGB_CONTROLLER_URL.to_string(), v.trim().to_string());
+    }
+    if let Some(v) = req.rgb_token {
+        if v.is_empty() {
+            updates.insert(settings_svc::KEY_RGB_CONTROLLER_TOKEN.to_string(), String::new());
+        } else {
+            updates.insert(settings_svc::KEY_RGB_CONTROLLER_TOKEN.to_string(), v);
         }
     }
 

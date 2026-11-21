@@ -110,10 +110,10 @@ export default function Tasks() {
   const totalRows = importJobs.length + variantJobs.length
 
   return (
-    <div className="page-shell max-w-5xl">
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24">
       <div className="mb-7">
-        <h1 className="page-title">Задачи</h1>
-        <p className="page-subtitle">Импорт, подготовка медиа и конвертация в меньшие качества. Статусы обновляются автоматически.</p>
+        <h1 className="text-3xl font-black text-white tracking-tight">Задачи</h1>
+        <p className="text-sm text-ink-400 mt-1">Импорт, подготовка медиа и конвертация в меньшие качества. Статусы обновляются автоматически.</p>
       </div>
 
       {totalRows === 0 ? (

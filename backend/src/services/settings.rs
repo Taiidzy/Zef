@@ -19,6 +19,8 @@ pub const KEY_PLAYBACK_MODE: &str = "playback_mode";
 pub const KEY_FFMPEG_THREADS: &str = "ffmpeg_threads";
 pub const KEY_FFMPEG_CRF: &str = "ffmpeg_crf";
 pub const KEY_FFMPEG_PRESET: &str = "ffmpeg_preset";
+pub const KEY_RGB_CONTROLLER_URL: &str = "rgb_controller_url";
+pub const KEY_RGB_CONTROLLER_TOKEN: &str = "rgb_controller_token";
 
 /// Valid x264 presets, from fastest to slowest.
 pub const FFMPEG_PRESETS: &[&str] = &[
@@ -50,6 +52,19 @@ pub async fn ffmpeg_encode_params(pool: &SqlitePool) -> ApiResult<(String, Strin
         .map(|v| v.to_string())
         .unwrap_or_else(|| "22".into());
     Ok((preset, crf))
+}
+
+/// Resolved RGB Controller credentials. Admin-stored values win over the
+/// environment config. An empty stored value means "no override" (env is used).
+pub async fn rgb_credentials(pool: &SqlitePool, defaults: &crate::config::Config) -> ApiResult<(Option<String>, Option<String>)> {
+    let url = get(pool, KEY_RGB_CONTROLLER_URL).await?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| defaults.rgb_controller_url.clone());
+    let token = get(pool, KEY_RGB_CONTROLLER_TOKEN).await?
+        .filter(|s| !s.is_empty())
+        .or_else(|| defaults.rgb_controller_token.clone());
+    Ok((url, token))
 }
 
 pub async fn update_batch(

@@ -5,6 +5,7 @@ import {
   FiDownloadCloud,
   FiHardDrive,
   FiKey,
+  FiSun,
   FiTrash2,
   FiUser,
   FiUsers,
@@ -20,6 +21,7 @@ const TABS = [
   { key: 'users', label: 'Пользователи', icon: FiUsers, admin: true },
   { key: 'qb', label: 'qBittorrent', icon: FiDownloadCloud, admin: true },
   { key: 'media', label: 'Хранилище', icon: FiHardDrive, admin: true },
+  { key: 'ambient', label: 'Подсветка', icon: FiSun, admin: true },
   { key: 'system', label: 'Система', icon: FiActivity, admin: true },
 ]
 
@@ -54,6 +56,7 @@ export default function Settings() {
       {tab === 'profile' && <ProfileTab />}
       {tab === 'users' && isAdmin && <UsersTab />}
       {tab === 'qb' && isAdmin && <QbTab />}
+      {tab === 'ambient' && isAdmin && <AmbientTab />}
       {tab === 'media' && isAdmin && <MediaTab />}
       {tab === 'system' && isAdmin && <SystemTab />}
     </motion.div>
@@ -346,6 +349,68 @@ function QbTab() {
             место. 0 — никогда не удалять. Удаляются только торренты, добавленные через Zef, и только
             после успешного импорта. На странице «Загрузки» есть кнопка «Удалить сейчас».
           </p>
+        </div>
+        {msg && <div className="text-sm text-ink-300">{msg}</div>}
+        <Button type="submit" variant="primary" className="w-fit" loading={loading}>Сохранить</Button>
+      </form>
+    </Card>
+  )
+}
+
+function AmbientTab() {
+  const { data, reload } = useApi<SettingsType>(() => api.get('/settings'), [])
+  const [url, setUrl] = useState('')
+  const [token, setToken] = useState('')
+  const [msg, setMsg] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  /* eslint-disable react/set-state-in-effect */
+  useEffect(() => {
+    if (!data) return
+    setUrl(data.rgb_url || '')
+    setToken('')
+  }, [data])
+  /* eslint-enable react/set-state-in-effect */
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault()
+    setMsg('')
+    setLoading(true)
+    try {
+      await api.put('/settings', {
+        rgb_url: url.trim(),
+        rgb_token: token || undefined,
+      })
+      setToken('')
+      setMsg('Настройки подсветки сохранены.')
+      reload()
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : 'Ошибка')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <Card title="Ambient Light (RGB Controller)">
+      <p className="text-sm text-ink-400 mb-5">
+        Адрес и токен RGB Controller хранятся только на сервере и не передаются в интерфейс.
+        Подсветка включается/выключается из плеера; здесь настраивается только соединение.
+      </p>
+      <form onSubmit={save} className="flex flex-col gap-5 max-w-md">
+        <div>
+          <label className="field-label">URL сервера RGB Controller</label>
+          <input className="field" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://127.0.0.1:8787" />
+        </div>
+        <div>
+          <label className="field-label">Токен {data?.rgb_has_token ? '(настроен — оставьте пустым, чтобы не менять)' : ''}</label>
+          <input
+            className="field"
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder={data?.rgb_has_token ? '••••••••' : 'Опционально'}
+          />
         </div>
         {msg && <div className="text-sm text-ink-300">{msg}</div>}
         <Button type="submit" variant="primary" className="w-fit" loading={loading}>Сохранить</Button>

@@ -167,6 +167,9 @@ export interface Settings {
   ffmpeg_threads: number | null
   ffmpeg_preset: string
   ffmpeg_crf: string
+  /** RGB Controller base URL for Ambient Light (empty = not configured). */
+  rgb_url: string
+  rgb_has_token: boolean
 }
 
 export interface FavoriteItem {
