@@ -20,6 +20,8 @@ export interface Film {
   duration_seconds: number | null
   container_format: string | null
   poster_url: string | null
+  /** Wide backdrop/banner; null when only a poster exists. */
+  backdrop_url: string | null
   added_at: string
 }
 

@@ -12,6 +12,7 @@ pub struct Film {
     pub original_name: Option<String>,
     pub container_format: Option<String>,
     pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
     pub added_at: String,
 }
 
@@ -25,6 +26,8 @@ pub struct FilmView {
     pub duration_seconds: Option<i64>,
     pub container_format: Option<String>,
     pub poster_url: Option<String>,
+    /// Wide backdrop/banner; `None` when only a poster exists.
+    pub backdrop_url: Option<String>,
     pub added_at: String,
 }
 
@@ -38,6 +41,7 @@ impl FilmView {
             duration_seconds: f.duration_seconds,
             container_format: f.container_format.clone(),
             poster_url: f.poster_path.as_ref().map(|p| format!("{base_poster}{p}")),
+            backdrop_url: f.backdrop_path.as_ref().map(|p| format!("{base_poster}{p}")),
             added_at: f.added_at.clone(),
         }
     }

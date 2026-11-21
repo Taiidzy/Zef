@@ -74,7 +74,10 @@ export default function FilmDetail() {
       {/* Backdrop */}
       <div className="relative">
         <div className="absolute inset-0">
-          {f.poster_url ? (
+          {f.backdrop_url ? (
+            <img src={f.backdrop_url} alt="" className="w-full h-full object-cover object-top" />
+          ) : f.poster_url ? (
+            // No separate backdrop: fall back to the stretched poster.
             <img src={f.poster_url} alt="" className="w-full h-full object-cover object-top" />
           ) : (
             <div className="w-full h-full bg-gradient-to-br from-ink-700 via-ink-850 to-burgundy-900/70" />
@@ -134,7 +137,7 @@ export default function FilmDetail() {
         open={editOpen}
         mediaType="film"
         id={f.id}
-        initial={{ title: f.title, description: f.description || '', year: f.year, posterUrl: f.poster_url }}
+        initial={{ title: f.title, description: f.description || '', year: f.year, posterUrl: f.poster_url, backdropUrl: f.backdrop_url }}
         onClose={() => setEditOpen(false)}
         onSaved={() => film.reload()}
       />

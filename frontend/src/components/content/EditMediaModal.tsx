@@ -8,6 +8,8 @@ export interface EditMediaInit {
   description: string
   year: number | null
   posterUrl: string | null
+  /** Only used for films; series leave this unset. */
+  backdropUrl?: string | null
 }
 
 export default function EditMediaModal({
@@ -30,9 +32,12 @@ export default function EditMediaModal({
   const [year, setYear] = useState(initial.year ? String(initial.year) : '')
   const [poster, setPoster] = useState<string | null>(initial.posterUrl)
   const [posterFile, setPosterFile] = useState<File | null>(null)
+  const [backdrop, setBackdrop] = useState<string | null>(initial.backdropUrl ?? null)
+  const [backdropFile, setBackdropFile] = useState<File | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
+  const backdropRef = useRef<HTMLInputElement>(null)
 
   const save = async () => {
     setError('')
@@ -48,6 +53,11 @@ export default function EditMediaModal({
         fd.append('poster', posterFile)
         await api.post(`/${mediaType}s/${id}/poster`, fd)
       }
+      if (mediaType === 'film' && backdropFile) {
+        const fd = new FormData()
+        fd.append('backdrop', backdropFile)
+        await api.post(`/films/${id}/backdrop`, fd)
+      }
       onSaved()
       onClose()
     } catch (e) {
@@ -61,6 +71,12 @@ export default function EditMediaModal({
     if (!f) return
     setPosterFile(f)
     setPoster(URL.createObjectURL(f))
+  }
+
+  const onBackdropFile = (f: File | undefined) => {
+    if (!f) return
+    setBackdropFile(f)
+    setBackdrop(URL.createObjectURL(f))
   }
 
   return (
@@ -106,6 +122,35 @@ export default function EditMediaModal({
             </div>
           </div>
         </div>
+
+        {mediaType === 'film' && (
+          <div className="rounded-xl bg-black/20 border border-white/10 p-3">
+            <button
+              type="button"
+              onClick={() => backdropRef.current?.click()}
+              className="w-full h-24 rounded-lg overflow-hidden bg-ink-800 border border-white/10 grid place-items-center hover:border-accent-500/40 transition-colors"
+            >
+              {backdrop ? (
+                <img src={backdrop} alt="banner" className="w-full h-full object-cover" />
+              ) : (
+                <span className="flex items-center gap-2 text-ink-400 text-xs">
+                  <FiUpload size={16} />
+                  Банер (широкий фон)
+                </span>
+              )}
+            </button>
+            <input
+              ref={backdropRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => onBackdropFile(e.target.files?.[0])}
+            />
+            <p className="text-[11px] text-ink-500 mt-2">
+              Используется как фон шапки. Не задан — будет показан постер (растянутый).
+            </p>
+          </div>
+        )}
 
         <div>
           <label className="field-label">Описание</label>
