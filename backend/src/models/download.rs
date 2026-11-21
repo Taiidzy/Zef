@@ -22,6 +22,13 @@ pub struct Download {
     pub category: Option<String>,
     pub imported: i64,
     pub import_state: Option<String>,
+    /// Added through Zef (tagged `zef` in qBittorrent) — eligible for
+    /// automatic cleanup after import.
+    pub zef_added: i64,
+    /// When the torrent and its source files may be removed from qBittorrent.
+    pub cleanup_after: Option<String>,
+    /// NULL while pending, `deleted` once removed from qBittorrent.
+    pub cleanup_state: Option<String>,
     pub added_at: String,
     pub updated_at: String,
 }
@@ -44,6 +51,9 @@ pub struct DownloadView {
     pub category: Option<String>,
     pub imported: bool,
     pub import_state: Option<String>,
+    pub zef_added: bool,
+    pub cleanup_after: Option<String>,
+    pub cleanup_state: Option<String>,
     pub added_at: String,
     pub updated_at: String,
 }
@@ -67,6 +77,9 @@ impl DownloadView {
             category: d.category.clone(),
             imported: d.imported != 0,
             import_state: d.import_state.clone(),
+            zef_added: d.zef_added != 0,
+            cleanup_after: d.cleanup_after.clone(),
+            cleanup_state: d.cleanup_state.clone(),
             added_at: d.added_at.clone(),
             updated_at: d.updated_at.clone(),
         }

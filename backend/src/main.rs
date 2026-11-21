@@ -63,6 +63,7 @@ async fn main() {
     // Background maintenance tasks.
     spawn_cleanup(transcode.clone());
     spawn_sync(state.clone());
+    spawn_download_cleanup(state.clone());
 
     let app = routes::build_router(state.clone()).with_state(state.clone());
 
@@ -111,6 +112,18 @@ fn spawn_sync(state: Arc<state::AppState>) {
             if let Err(e) = routes::downloads::sync_downloads(&state).await {
                 tracing::debug!("sync skipped: {e}");
             }
+        }
+    });
+}
+
+/// Hourly removal of imported Zef-added downloads whose retention expired.
+/// The scheduler itself is a no-op while retention is set to 0.
+fn spawn_download_cleanup(state: Arc<state::AppState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            services::cleanup::run_due(&state).await;
         }
     });
 }

@@ -40,6 +40,8 @@ async fn get_settings(
         .await?.unwrap_or_else(|| "auto".into());
     let ffmpeg_threads = settings_svc::get_i64(&state.pool, settings_svc::KEY_FFMPEG_THREADS)
         .await?;
+    let qb_path_map = settings_svc::qb_path_map(&state.pool).await?;
+    let import_cleanup_days = settings_svc::import_cleanup_days(&state.pool).await?;
 
     let qb_has_password = settings_svc::get(&state.pool, settings_svc::KEY_QB_PASSWORD)
         .await?
@@ -56,6 +58,8 @@ async fn get_settings(
         "transcode_max_resolution": transcoding.max_resolution,
         "playback_mode": playback_mode,
         "ffmpeg_threads": ffmpeg_threads,
+        "qb_path_map": qb_path_map,
+        "import_cleanup_days": import_cleanup_days,
     })))
 }
 
@@ -69,6 +73,10 @@ struct UpdateSettingsPayload {
     transcode_max_resolution: Option<i64>,
     playback_mode: Option<String>,
     ffmpeg_threads: Option<i64>,
+    /// `FROM=TO` path mapping; an empty string clears the stored value.
+    qb_path_map: Option<String>,
+    /// Days to keep imported downloads; 0 disables auto-cleanup.
+    import_cleanup_days: Option<i64>,
 }
 
 async fn update_settings(
@@ -117,6 +125,18 @@ async fn update_settings(
     if let Some(v) = req.ffmpeg_threads {
         if v >= 1 {
             updates.insert(settings_svc::KEY_FFMPEG_THREADS.to_string(), v.to_string());
+        }
+    }
+    // Always stored, even when empty: clearing the field must disable the
+    // mapping instead of silently falling back to the environment value.
+    if let Some(v) = req.qb_path_map {
+        updates.insert(settings_svc::KEY_QB_PATH_MAP.to_string(), v.trim().to_string());
+    }
+    if let Some(v) = req.import_cleanup_days {
+        if (0..=365).contains(&v) {
+            updates.insert(settings_svc::KEY_IMPORT_CLEANUP_DAYS.to_string(), v.to_string());
+        } else {
+            return Err(ApiError::bad_request("Retention must be between 0 and 365 days"));
         }
     }
 

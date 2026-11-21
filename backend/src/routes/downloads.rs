@@ -20,6 +20,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/{hash}/resume", axum::routing::post(resume))
         .route("/{hash}/preview", axum::routing::get(preview_import))
         .route("/{hash}/import", axum::routing::post(import_one))
+        .route("/{hash}/cleanup", axum::routing::post(cleanup_one))
         .route("/{hash}", axum::routing::delete(delete_one))
         .route("/sync", axum::routing::post(sync_now))
 }
@@ -171,6 +172,21 @@ async fn import_one(
     })))
 }
 
+/// Manual "delete now": removes the torrent and its files from qBittorrent
+/// right away (guards: added by Zef and successfully imported).
+async fn cleanup_one(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    let dl: Option<Download> = sqlx::query_as("SELECT * FROM downloads WHERE hash = ?1")
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(dl) = dl else { return Err(ApiError::NotFound) };
+    crate::services::cleanup::cleanup_now(&state, &dl).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 async fn preview_import(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
@@ -180,7 +196,7 @@ async fn preview_import(
         .fetch_optional(&state.pool)
         .await?;
     let Some(id) = id else { return Err(ApiError::NotFound) };
-    Ok(Json(importer::preview_download(&state.pool, id).await?))
+    Ok(Json(importer::preview_download(&state.pool, &state.data_dir, id).await?))
 }
 
 async fn sync_now(State(state): State<Arc<AppState>>) -> ApiResult<axum::http::StatusCode> {
@@ -217,10 +233,14 @@ async fn upsert_torrent(state: &Arc<AppState>, t: &crate::services::torrent::Tor
         .await?;
 
     let progress = (t.progress * 100.0).min(100.0);
+    let added_by_zef: i64 = i64::from(t.tags.iter().any(|tag| tag == crate::services::torrent::ZEF_TAG));
     if let Some(id) = existing {
         sqlx::query(
             "UPDATE downloads SET name=?1, save_path=?2, content_path=?3, status=?4, progress=?5,
-             downloaded_size=?6, total_size=?7, download_speed=?8, upload_speed=?9, ratio=?10, category=?11, eta_seconds=?12, seeds=?13, leeches=?14, updated_at=?15
+             downloaded_size=?6, total_size=?7, download_speed=?8, upload_speed=?9, ratio=?10, category=?11, eta_seconds=?12, seeds=?13, leeches=?14, updated_at=?15,
+             zef_added = CASE WHEN ?17 != 0 THEN 1 ELSE zef_added END,
+             cleanup_after = CASE WHEN cleanup_state = 'deleted' THEN NULL ELSE cleanup_after END,
+             cleanup_state = CASE WHEN cleanup_state = 'deleted' THEN NULL ELSE cleanup_state END
              WHERE id=?16",
         )
         .bind(&t.name)
@@ -239,12 +259,13 @@ async fn upsert_torrent(state: &Arc<AppState>, t: &crate::services::torrent::Tor
         .bind(t.num_leechs)
         .bind(&now)
         .bind(id)
+        .bind(added_by_zef)
         .execute(&state.pool)
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO downloads (hash, name, save_path, content_path, status, progress, downloaded_size, total_size, download_speed, upload_speed, ratio, category, eta_seconds, seeds, leeches, added_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)",
+            "INSERT INTO downloads (hash, name, save_path, content_path, status, progress, downloaded_size, total_size, download_speed, upload_speed, ratio, category, eta_seconds, seeds, leeches, zef_added, added_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)",
         )
         .bind(&t.hash)
         .bind(&t.name)
@@ -261,6 +282,7 @@ async fn upsert_torrent(state: &Arc<AppState>, t: &crate::services::torrent::Tor
         .bind(t.eta)
         .bind(t.num_seeds)
         .bind(t.num_leechs)
+        .bind(added_by_zef)
         .bind(&now)
         .execute(&state.pool)
         .await?;

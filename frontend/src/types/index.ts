@@ -107,6 +107,12 @@ export interface Download {
   category: string | null
   imported: boolean
   import_state: string | null
+  /** Added through Zef (tagged `zef` in qBittorrent) — eligible for cleanup. */
+  zef_added: boolean
+  /** When the torrent + source files may be removed from qBittorrent. */
+  cleanup_after: string | null
+  /** NULL while pending, 'deleted' once removed from qBittorrent. */
+  cleanup_state: string | null
   added_at: string
   updated_at: string
 }
@@ -140,6 +146,10 @@ export interface Settings {
   qb_url: string
   qb_username: string
   qb_has_password: boolean
+  /** `FROM=TO` path mapping between the qBittorrent filesystem and Zef's. */
+  qb_path_map: string
+  /** Days to keep an imported Zef download in qBittorrent (0 = forever). */
+  import_cleanup_days: number
   transcode_max_concurrent: number
   transcoding_enabled: boolean
   transcode_max_resolution: number

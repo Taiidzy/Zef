@@ -7,6 +7,11 @@ use sqlx::SqlitePool;
 pub const KEY_QB_URL: &str = "qb_url";
 pub const KEY_QB_USERNAME: &str = "qb_username";
 pub const KEY_QB_PASSWORD: &str = "qb_password";
+/// `FROM=TO` path mapping between the qBittorrent filesystem and Zef's.
+pub const KEY_QB_PATH_MAP: &str = "qb_path_map";
+/// Days to keep a Zef-added download in qBittorrent after a successful
+/// import before removing it together with its files (0 = never).
+pub const KEY_IMPORT_CLEANUP_DAYS: &str = "import_cleanup_days";
 pub const KEY_TRANSCODE_MAX_CONCURRENT: &str = "transcode_max_concurrent";
 pub const KEY_TRANSCODING_ENABLED: &str = "transcoding_enabled";
 pub const KEY_TRANSCODE_MAX_RESOLUTION: &str = "transcode_max_resolution";
@@ -65,6 +70,32 @@ pub async fn qb_creds(pool: &SqlitePool, _defaults: &crate::config::Config) -> A
         .or_else(|| std::env::var("QBITTORRENT_PASSWORD").ok())
         .unwrap_or_default();
     Ok(QbCreds { url, username, password })
+}
+
+/// Path mapping between the filesystem qBittorrent reports and the filesystem
+/// Zef sees (`FROM=TO` pairs). An explicit value in the settings table wins
+/// over the `QBITTORRENT_PATH_MAP` environment variable, so an admin can
+/// override or clear it at runtime. Empty means "paths already match".
+pub async fn qb_path_map(pool: &SqlitePool) -> ApiResult<String> {
+    match get(pool, KEY_QB_PATH_MAP).await? {
+        Some(stored) => Ok(stored),
+        None => Ok(std::env::var("QBITTORRENT_PATH_MAP").unwrap_or_default()),
+    }
+}
+
+/// Retention for imported downloads, in days (0 = keep forever).
+///
+/// An explicit settings value wins over `ZEF_IMPORT_CLEANUP_DAYS`, so the
+/// administrator can turn the cleanup off from the UI at any time.
+pub async fn import_cleanup_days(pool: &SqlitePool) -> ApiResult<i64> {
+    if let Some(stored) = get(pool, KEY_IMPORT_CLEANUP_DAYS).await? {
+        return Ok(stored.parse().unwrap_or(0).clamp(0, 365));
+    }
+    Ok(std::env::var("ZEF_IMPORT_CLEANUP_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+        .clamp(0, 365))
 }
 
 #[derive(Debug, Clone, Copy)]

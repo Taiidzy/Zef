@@ -26,6 +26,7 @@ type Filter = 'all' | 'downloading' | 'seeding' | 'paused' | 'completed' | 'erro
 type SortKey = 'recent' | 'progress' | 'size' | 'speed'
 
 function groupFor(d: Download): Filter {
+  if (d.status === 'removed') return 'completed'
   if (d.progress >= 99.9) return 'completed'
   const s = d.status
   if (s === 'error' || s === 'missingFiles') return 'error'
@@ -65,10 +66,20 @@ const STATUS_LABEL: Record<string, string> = {
   moving: 'Перемещение',
   error: 'Ошибка',
   missingFiles: 'Нет файлов',
+  removed: 'Удалено',
+}
+
+/** `cleanup_after` comes from SQLite as UTC "YYYY-MM-DD HH:MM:SS". */
+function cleanupDate(value: string): string {
+  const normalized = value.includes('T') ? value : `${value.replace(' ', 'T')}Z`
+  const t = Date.parse(normalized)
+  return Number.isNaN(t) ? value : new Date(t).toLocaleDateString('ru-RU')
 }
 
 export default function Downloads() {
-  const { data, loading, reload } = useApi<Download[]>(() => api.get('/downloads'), [])
+  // `loading` — first page load only; `refreshing` — background polling,
+  // the list stays on screen while it runs.
+  const { data, loading, refreshing, error, reload } = useApi<Download[]>(() => api.get('/downloads'), [])
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortKey>('recent')
@@ -78,6 +89,8 @@ export default function Downloads() {
   const [deleteFor, setDeleteFor] = useState<Download | null>(null)
   const [deleteFiles, setDeleteFiles] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [cleanupFor, setCleanupFor] = useState<Download | null>(null)
+  const [cleaningUp, setCleaningUp] = useState(false)
 
   useEffect(() => {
     const t = setInterval(reload, 5000)
@@ -134,6 +147,21 @@ export default function Downloads() {
     setDeleteFor(null)
   }
 
+  // Remove the torrent and its files from qBittorrent right away. The
+  // library keeps its own copy, so nothing in Zef is lost.
+  const confirmCleanup = async () => {
+    if (!cleanupFor?.hash) return
+    setCleaningUp(true)
+    try {
+      await api.post(`/downloads/${cleanupFor.hash}/cleanup`)
+      reload()
+    } catch {
+      /* the row keeps its state; the next refresh shows the real status */
+    }
+    setCleaningUp(false)
+    setCleanupFor(null)
+  }
+
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24">
       {/* Header */}
@@ -144,7 +172,7 @@ export default function Downloads() {
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" onClick={reload}>
-            <FiRefreshCw className={loading ? 'animate-spin' : ''} size={15} />
+            <FiRefreshCw className={refreshing ? 'animate-spin' : ''} size={15} />
             Обновить
           </Button>
           <Button variant="primary" onClick={() => setAddOpen(true)}>
@@ -188,8 +216,27 @@ export default function Downloads() {
         </div>
       </div>
 
+      {/* A failed background refresh keeps the current cards: only a banner is
+          added, the last known progress/speed values stay on screen. */}
+      {error && data && !loading && (
+        <div className="mb-4 text-sm text-accent-400 bg-accent-500/10 border border-accent-500/25 rounded-xl px-4 py-3">
+          Не удалось обновить список: {error}. Показаны последние данные.
+        </div>
+      )}
+
+      {/* `loading` is true only for the very first page load; polling every few
+          seconds never hides or replaces the list below. */}
       {loading ? (
         <div className="flex justify-center py-16"><Spinner size={30} /></div>
+      ) : error && !data ? (
+        <div className="flex flex-col items-center gap-3 py-14 text-center">
+          <div className="text-sm text-accent-400 bg-accent-500/10 border border-accent-500/25 rounded-xl px-4 py-3">
+            Не удалось загрузить список загрузок: {error}
+          </div>
+          <Button variant="ghost" onClick={reload}>
+            <FiRefreshCw size={15} /> Повторить
+          </Button>
+        </div>
       ) : list.length === 0 ? (
         <EmptyState
           title={filter !== 'all' || query ? 'Ничего не найдено' : 'Нет загрузок'}
@@ -241,6 +288,7 @@ export default function Downloads() {
                   </div>
 
                   <div className="flex flex-col gap-2 shrink-0 items-end">
+                    {d.status !== 'removed' && (
                     <div className="flex gap-1.5">
                       <Button variant="ghost" size="icon" onClick={() => d.hash && setFilesFor(d)} title="Файлы и выборочное скачивание">
                         <FiFolder size={15} />
@@ -258,6 +306,7 @@ export default function Downloads() {
                         <FiTrash2 size={15} />
                       </Button>
                     </div>
+                    )}
 
                     {completed && !d.imported && (
                       <Button variant="primary" size="sm" onClick={() => d.hash && setImportFor(d)} disabled={!d.hash}>
@@ -269,6 +318,17 @@ export default function Downloads() {
                     )}
                     {!d.imported && d.import_state && (
                       <Chip tone="danger">{d.import_state}</Chip>
+                    )}
+                    {d.cleanup_state === 'deleted' && (
+                      <Chip tone="neutral">источник удалён из qBittorrent</Chip>
+                    )}
+                    {d.cleanup_state !== 'deleted' && d.cleanup_after && (
+                      <Chip tone="neutral">удалится {cleanupDate(d.cleanup_after)}</Chip>
+                    )}
+                    {d.zef_added && d.imported && d.cleanup_state !== 'deleted' && (
+                      <Button variant="danger" size="sm" onClick={() => setCleanupFor(d)} title="Удалить торрент и скачанные файлы из qBittorrent">
+                        <FiTrash2 size={13} /> Удалить с диска
+                      </Button>
                     )}
                   </div>
                 </div>
@@ -315,6 +375,20 @@ export default function Downloads() {
         loading={deleting}
         onConfirm={confirmDelete}
         onClose={() => setDeleteFor(null)}
+      />
+
+      <ConfirmDialog
+        open={!!cleanupFor}
+        title="Удалить загрузку с диска"
+        message={
+          <span>
+            Удалить «{cleanupFor?.name}» из qBittorrent вместе со скачанными файлами? В библиотеке
+            Zef остаётся копия, раздача торрента прекратится.
+          </span>
+        }
+        loading={cleaningUp}
+        onConfirm={confirmCleanup}
+        onClose={() => setCleanupFor(null)}
       />
     </motion.div>
   )

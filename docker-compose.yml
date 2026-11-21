@@ -17,8 +17,19 @@ services:
       QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"
       QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
       QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+      # FROM=TO path mapping when qBittorrent sees a different filesystem
+      # than Zef's container (e.g. /downloads=/app/data/downloads). Pairs are
+      # separated by ';' or newlines; can also be set in Settings.
+      QBITTORRENT_PATH_MAP: "${QBITTORRENT_PATH_MAP:-}"
+      # Days to keep an imported Zef download in qBittorrent; 0 = keep.
+      ZEF_IMPORT_CLEANUP_DAYS: "${ZEF_IMPORT_CLEANUP_DAYS:-0}"
     volumes:
       - ${DATA_DIR:-./data}:/app/data
+      # qBittorrent download folder, mounted at the same path qBittorrent
+      # reports (/downloads). Read-only: Zef only reads the sources here;
+      # removal happens through the qBittorrent API. Set QB_DOWNLOADS_DIR
+      # to the host path of your qBittorrent downloads.
+      - ${QB_DOWNLOADS_DIR:-/nonexistent}:/downloads:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # Not exposed to the host; only reachable via nginx.

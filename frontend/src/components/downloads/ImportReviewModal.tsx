@@ -43,8 +43,16 @@ export default function ImportReviewModal({
   const confirm = async () => {
     setImporting(true)
     setError('')
-    try {
-      await api.post(`/downloads/${hash}/import`, { kind: kind === 'auto' ? undefined : kind, title: title.trim() || undefined })
+    try
+      {
+      // Send the title only when the user edited it: an untouched suggestion
+      // lets the backend derive a proper title per file (movie packs) or from
+      // the show folder instead of applying one label to everything.
+      const edited = preview != null && title.trim() !== preview.suggested_title.trim()
+      await api.post(`/downloads/${hash}/import`, {
+        kind: kind === 'auto' ? undefined : kind,
+        title: edited && title.trim() ? title.trim() : undefined,
+      })
       onImported()
       onClose()
     } catch (e) {
@@ -86,7 +94,7 @@ export default function ImportReviewModal({
             <div className="overflow-y-auto rounded-xl bg-black/20 divide-y divide-white/5 max-h-[40vh]">
               {preview.files.map((file) => (
                 <div key={file.path} className="px-3.5 py-2.5 text-sm flex items-center gap-3">
-                  <span className="text-ink-300 truncate flex-1">{file.path.split('/').pop()}</span>
+                  <span className="text-ink-300 truncate flex-1">{file.path.split(/[\\/]/).pop()}</span>
                   {file.season && (
                     <span className="text-ink-400 text-xs shrink-0">
                       S{file.season} · E{file.episode}

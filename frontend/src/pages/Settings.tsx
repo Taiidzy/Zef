@@ -256,6 +256,8 @@ function QbTab() {
   const [url, setUrl] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [pathMap, setPathMap] = useState('')
+  const [cleanupDays, setCleanupDays] = useState('0')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -264,6 +266,8 @@ function QbTab() {
     setUrl(data.qb_url)
     setUsername(data.qb_username)
     setPassword('')
+    setPathMap(data.qb_path_map ?? '')
+    setCleanupDays(String(data.import_cleanup_days ?? 0))
   }, [data])
 
   const save = async (e: FormEvent) => {
@@ -271,10 +275,13 @@ function QbTab() {
     setMsg('')
     setLoading(true)
     try {
+      const days = Number(cleanupDays)
       await api.put('/settings', {
         qb_url: url.trim(),
         qb_username: username.trim(),
         qb_password: password || undefined,
+        qb_path_map: pathMap.trim(),
+        import_cleanup_days: Number.isFinite(days) ? Math.min(365, Math.max(0, Math.trunc(days))) : 0,
       })
       setPassword('')
       setMsg('Настройки qBittorrent сохранены')
@@ -305,6 +312,38 @@ function QbTab() {
             Пароль {data?.qb_has_password ? '(настроен — оставьте пустым, чтобы не менять)' : ''}
           </label>
           <input className="field" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        </div>
+        <div>
+          <label className="field-label">Соответствие путей загрузок</label>
+          <input
+            className="field"
+            value={pathMap}
+            onChange={(e) => setPathMap(e.target.value)}
+            placeholder="/downloads=/app/data/downloads"
+            aria-label="Соответствие путей загрузок"
+          />
+          <p className="text-xs text-ink-500 mt-1.5">
+            Пары «путь в qBittorrent = путь в Zef», несколько через «;». Нужно, когда каталог загрузок
+            смонтирован в контейнеры по-разному; оставьте пустым, если пути совпадают. Пустое поле
+            отключает настроенное соответствие.
+          </p>
+        </div>
+        <div>
+          <label className="field-label">Хранить загрузку после импорта, дней</label>
+          <input
+            className="field"
+            type="number"
+            min={0}
+            max={365}
+            value={cleanupDays}
+            onChange={(e) => setCleanupDays(e.target.value)}
+            aria-label="Срок хранения загрузки после импорта"
+          />
+          <p className="text-xs text-ink-500 mt-1.5">
+            Файлы импортированы в библиотеку копией — саму загрузку можно удалить, чтобы освободить
+            место. 0 — никогда не удалять. Удаляются только торренты, добавленные через Zef, и только
+            после успешного импорта. На странице «Загрузки» есть кнопка «Удалить сейчас».
+          </p>
         </div>
         {msg && <div className="text-sm text-ink-300">{msg}</div>}
         <Button type="submit" variant="primary" className="w-fit" loading={loading}>Сохранить</Button>

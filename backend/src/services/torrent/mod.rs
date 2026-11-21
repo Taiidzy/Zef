@@ -32,7 +32,10 @@ pub struct TorrentInfo {
     pub state: String,
     #[serde(default)]
     pub save_path: String,
-    #[serde(default)]
+    /// Absolute path of the torrent content (the video file for a
+    /// single-file torrent, the folder for a multi-file one). qBittorrent
+    /// reports it since 4.3; older builds simply omit the field.
+    #[serde(default, alias = "contentPath")]
     pub content_path: String,
     #[serde(default)]
     pub category: String,
@@ -42,7 +45,14 @@ pub struct TorrentInfo {
     pub num_seeds: i64,
     #[serde(default)]
     pub num_leechs: i64,
+    /// qBittorrent tags. The `zef` tag marks torrents added through Zef —
+    /// only those are ever removed by the cleanup task.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
+
+/// Tag applied to every torrent Zef adds to qBittorrent.
+pub const ZEF_TAG: &str = "zef";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TorrentFile {
@@ -239,7 +249,9 @@ impl QbClient {
 
     pub async fn add_magnets(&self, urls: &[String], category: Option<&str>) -> ApiResult<()> {
         let joined = urls.join("\n");
-        let mut fields: Vec<(&str, &str)> = vec![("urls", &joined)];
+        // The tag records provenance in qBittorrent itself, so it survives
+        // Zef restarts and works for both magnets and .torrent uploads.
+        let mut fields: Vec<(&str, &str)> = vec![("urls", &joined), ("tags", ZEF_TAG)];
         if let Some(c) = category {
             fields.push(("category", c));
         }
@@ -264,6 +276,7 @@ impl QbClient {
             .mime_str("application/x-bittorrent")
             .unwrap();
         let mut form = reqwest::multipart::Form::new().part("torrents", part);
+        form = form.text("tags", ZEF_TAG.to_string());
         if let Some(c) = category {
             form = form.text("category", c.to_string());
         }
