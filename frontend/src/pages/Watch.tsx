@@ -51,6 +51,9 @@ export default function Watch() {
   const [ended, setEnded] = useState(false)
   const [sourceKey, setSourceKey] = useState(0)
   const [controlsVisible, setControlsVisible] = useState(true)
+  // Media is not usable until vidstack has loaded it; touching play()/seek/
+  // volume before that throws "[vidstack] media not ready".
+  const [ready, setReady] = useState(false)
 
   const startPos = useRef(0)
   const lastSaved = useRef(0)
@@ -111,9 +114,15 @@ export default function Watch() {
     if (!el) return
 
     resumeApplied.current = false
+    setReady(false)
     const onLoaded = () => {
+      setReady(true)
       if (!resumeApplied.current && startPos.current > 30) {
-        el.currentTime = startPos.current
+        try {
+          el.currentTime = startPos.current
+        } catch {
+          /* not ready yet */
+        }
         resumeApplied.current = true
       }
     }
@@ -148,10 +157,7 @@ export default function Watch() {
     el.addEventListener('duration-change', onDur)
     el.addEventListener('volume-change', onVol)
     el.addEventListener('loaded-metadata', onLoaded)
-
-    setDuration(el.duration || 0)
-    setVolume(el.volume || 1)
-    setMuted(!!el.muted)
+    el.addEventListener('can-play', onLoaded)
 
     return () => {
       el.removeEventListener('time-update', onTime)
@@ -161,6 +167,7 @@ export default function Watch() {
       el.removeEventListener('duration-change', onDur)
       el.removeEventListener('volume-change', onVol)
       el.removeEventListener('loaded-metadata', onLoaded)
+      el.removeEventListener('can-play', onLoaded)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey])
@@ -217,22 +224,26 @@ export default function Watch() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = playerRef.current
-      if (!el || loading) return
+      if (!el || !ready || loading) return
       if (e.target instanceof HTMLElement && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA')) return
       switch (e.code) {
         case 'Space':
           e.preventDefault()
-          if (el.paused) void el.play()
+          if (el.paused) void el.play().catch(() => {})
           else el.pause()
           break
         case 'KeyM':
-          el.muted = !el.muted
+          try { el.muted = !el.muted } catch { /* not ready */ }
           break
         case 'ArrowRight':
-          el.currentTime = Math.min((el.currentTime || 0) + 10, el.duration || el.currentTime || 0)
+          if (el.currentTime !== undefined) {
+            try { el.currentTime = Math.min((el.currentTime || 0) + 10, el.duration || el.currentTime || 0) } catch { /* not ready */ }
+          }
           break
         case 'ArrowLeft':
-          el.currentTime = Math.max((el.currentTime || 0) - 10, 0)
+          if (el.currentTime !== undefined) {
+            try { el.currentTime = Math.max((el.currentTime || 0) - 10, 0) } catch { /* not ready */ }
+          }
           break
         case 'KeyF':
           toggleFullscreen()
@@ -242,7 +253,7 @@ export default function Watch() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading])
+  }, [loading, ready])
 
   // Fullscreen listener
   useEffect(() => {
@@ -253,11 +264,17 @@ export default function Watch() {
 
   // Apply volume when the source changes
   useEffect(() => {
-    if (loading || error) return
+    if (loading || error || !ready) return
     const el = playerRef.current
-    if (el) el.volume = volume
+    if (el) {
+      try {
+        el.volume = volume
+      } catch {
+        /* not ready */
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceKey])
+  }, [sourceKey, ready])
 
   const getSrc = (choice: string, start: number) => {
     if (info?.direct_play && (!info.transcoding_enabled || info.playback_mode !== 'transcode')) {
@@ -292,7 +309,7 @@ export default function Watch() {
 
   const pickQuality = (q: string) => {
     const el = playerRef.current
-    const keep = el?.currentTime || currentTime
+    const keep = ready ? el?.currentTime || currentTime : currentTime
     startPos.current = keep
     setQuality(q)
     setSourceKey((k) => k + 1)
@@ -301,38 +318,62 @@ export default function Watch() {
 
   const togglePlay = () => {
     const el = playerRef.current
-    if (!el) return
-    if (el.paused) void el.play()
+    if (!el || !ready) return
+    if (el.paused) void el.play().catch(() => {})
     else el.pause()
   }
 
   const seek = (t: number) => {
     const el = playerRef.current
-    if (el) el.currentTime = t
+    if (!el || !ready) return
+    try {
+      el.currentTime = t
+    } catch {
+      /* not ready */
+    }
     setCurrentTime(t)
   }
 
   const seekBy = (d: number) => {
     const el = playerRef.current
-    if (!el) return
+    if (!el || !ready) return
     const target = Math.max(0, Math.min(el.duration || 0, (el.currentTime || 0) + d))
-    el.currentTime = target
+    try {
+      el.currentTime = target
+    } catch {
+      /* not ready */
+    }
     setCurrentTime(target)
   }
 
   const setVol = (v: number) => {
     const el = playerRef.current
-    if (el) el.volume = v
+    if (!el || !ready) return
+    try {
+      el.volume = v
+    } catch {
+      /* not ready */
+    }
   }
 
   const toggleMute = () => {
     const el = playerRef.current
-    if (el) el.muted = !el.muted
+    if (!el || !ready) return
+    try {
+      el.muted = !el.muted
+    } catch {
+      /* not ready */
+    }
   }
 
   const setSpeed = (r: number) => {
     const el = playerRef.current
-    if (el) el.playbackRate = r
+    if (!el || !ready) return
+    try {
+      el.playbackRate = r
+    } catch {
+      /* not ready */
+    }
     setRate(r)
   }
 
