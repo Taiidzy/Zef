@@ -175,3 +175,22 @@ export interface ImportOutcome {
   series_ids: string[]
   import_state: string
 }
+
+/** A background import job (see GET /downloads/jobs). */
+export interface ImportJob {
+  id: number
+  download_id: number
+  hash: string | null
+  download_name: string
+  status: 'running' | 'done' | 'error'
+  phase: string | null
+  total_files: number
+  files_done: number
+  current_file: string | null
+  /** Library ids created by the import (empty until it finishes). */
+  film_ids: string[]
+  series_ids: string[]
+  error: string | null
+  created_at: string
+  updated_at: string
+}

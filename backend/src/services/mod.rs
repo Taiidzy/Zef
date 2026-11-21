@@ -1,5 +1,6 @@
 pub mod settings;
 pub mod cleanup;
+pub mod import_jobs;
 pub mod ffprobe;
 pub mod paths;
 pub mod torrent;

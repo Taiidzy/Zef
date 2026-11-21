@@ -15,7 +15,7 @@ import {
 } from 'react-icons/fi'
 import { api } from '../services/api'
 import { useApi } from '../hooks/useApi'
-import type { Download } from '../types'
+import type { Download, ImportJob } from '../types'
 import { Button, Chip, ConfirmDialog, EmptyState, ProgressBar, Spinner } from '../components/ui'
 import { fmtBytes, fmtEta, fmtRate } from '../services/format'
 import AddTorrentModal from '../components/downloads/AddTorrentModal'
@@ -80,6 +80,9 @@ export default function Downloads() {
   // `loading` — first page load only; `refreshing` — background polling,
   // the list stays on screen while it runs.
   const { data, loading, refreshing, error, reload } = useApi<Download[]>(() => api.get('/downloads'), [])
+  // Running background imports: composite on this page and polled with the same
+  // refresh tick, so progress survives navigating away and back.
+  const jobs = useApi<ImportJob[]>(() => api.get('/downloads/jobs'), [])
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortKey>('recent')
@@ -221,6 +224,30 @@ export default function Downloads() {
       {error && data && !loading && (
         <div className="mb-4 text-sm text-accent-400 bg-accent-500/10 border border-accent-500/25 rounded-xl px-4 py-3">
           Не удалось обновить список: {error}. Показаны последние данные.
+        </div>
+      )}
+
+      {/* Background imports in progress. These continue even if the page is
+          closed; this section reappears from the job list. */}
+      {jobs.data && jobs.data.length > 0 && (
+        <div className="mb-5 flex flex-col gap-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-white">
+            <Spinner size={15} /> Импорт идёт…
+          </div>
+          {jobs.data.map((j) => (
+            <div key={j.id} className="glass rounded-2xl px-4 py-3.5">
+              <div className="flex items-center justify-between gap-3 text-sm mb-2">
+                <span className="font-medium text-white truncate">{j.download_name}</span>
+                <span className="text-ink-400 text-xs shrink-0">
+                  {j.files_done} / {j.total_files} файлов
+                </span>
+              </div>
+              <ProgressBar value={j.total_files > 0 ? (j.files_done / j.total_files) * 100 : 0} />
+              <div className="mt-2 text-xs text-ink-400 truncate">
+                {j.current_file || 'Подготовка…'}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

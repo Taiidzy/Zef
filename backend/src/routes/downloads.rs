@@ -14,6 +14,8 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/", axum::routing::get(list).post(add_magnet))
         .route("/file", axum::routing::post(add_file))
+        .route("/jobs", axum::routing::get(jobs_list))
+        .route("/jobs/{id}", axum::routing::get(job_status))
         .route("/{hash}/files", axum::routing::get(torrent_files))
         .route("/{hash}/files/priority", axum::routing::post(set_file_priority))
         .route("/{hash}/pause", axum::routing::post(pause))
@@ -141,39 +143,41 @@ async fn import_one(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
     Json(req): Json<ImportPayload>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let dl: Option<Download> = sqlx::query_as("SELECT * FROM downloads WHERE hash = ?1")
-        .bind(&hash)
-        .fetch_optional(&state.pool)
-        .await?;
-    let Some(dl) = dl else {
-        return Err(ApiError::NotFound);
-    };
-
+) -> ApiResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
     let force = match req.kind.as_deref() {
         Some("film") => Some(ForceKind::Film),
         Some("series") => Some(ForceKind::Series),
         _ => None,
     };
 
-    let outcome = importer::import_download(
-        &state.pool,
-        &state.data_dir,
-        &state.config.ffprobe_path,
-        dl.id,
+    // Start the import in the background and return immediately; the UI polls
+    // the job status for progress.
+    let job_id = crate::services::import_jobs::start_import(
+        &state,
+        &hash,
         force,
         req.title.clone(),
         req.description.clone(),
     )
     .await?;
 
-    Ok(Json(serde_json::json!({
-        "films_imported": outcome.films_imported,
-        "series_imported": outcome.series_imported,
-        "film_ids": outcome.film_ids,
-        "series_ids": outcome.series_ids,
-        "import_state": if outcome.films_imported + outcome.series_imported > 0 { "imported" } else { "failed" },
-    })))
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "job_id": job_id, "status": "running" })),
+    ))
+}
+
+async fn job_status(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<crate::services::import_jobs::ImportJobView>> {
+    Ok(Json(crate::services::import_jobs::get_job(&state.pool, id).await?))
+}
+
+async fn jobs_list(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<crate::services::import_jobs::ImportJobView>>> {
+    Ok(Json(crate::services::import_jobs::active_jobs(&state.pool).await?))
 }
 
 /// Manual "delete now": removes the torrent and its files from qBittorrent

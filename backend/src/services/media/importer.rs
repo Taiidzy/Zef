@@ -52,6 +52,41 @@ pub struct ImportOutcome {
     pub series_ids: Vec<String>,
 }
 
+/// A point-in-time progress snapshot for a running import.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProgressUpdate {
+    pub phase: String,
+    pub total: usize,
+    pub done: usize,
+    pub current: Option<String>,
+}
+
+/// Writes progress into an `import_jobs` row. Cheap enough to call after
+/// every file; failures are swallowed (the import must not fail on progress).
+#[derive(Clone)]
+pub struct ProgressHandle {
+    pub pool: SqlitePool,
+    pub job_id: i64,
+}
+
+impl ProgressHandle {
+    pub async fn report(&self, u: &ProgressUpdate) {
+        let _ = sqlx::query(
+            "UPDATE import_jobs
+             SET phase = ?1, total_files = ?2, files_done = ?3, current_file = ?4,
+                 updated_at = datetime('now')
+             WHERE id = ?5",
+        )
+        .bind(&u.phase)
+        .bind(u.total as i64)
+        .bind(u.done as i64)
+        .bind(&u.current)
+        .bind(self.job_id)
+        .execute(&self.pool)
+        .await;
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ImportPreview {
     pub suggested_kind: String,
@@ -117,6 +152,7 @@ static RE_NUM_TRAILING: LazyLock<regex::Regex> =
 static RE_WEAK_STEM: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)^(?:cd|disc|dvd|part|pt)[ ._-]*\d{1,2}$").unwrap());
 
+#[allow(clippy::too_many_arguments)]
 pub async fn import_download(
     pool: &SqlitePool,
     data_dir: &Path,
@@ -125,6 +161,7 @@ pub async fn import_download(
     force: Option<ForceKind>,
     title_override: Option<String>,
     description_override: Option<String>,
+    progress: Option<&ProgressHandle>,
 ) -> ApiResult<ImportOutcome> {
     let dl: Option<Download> =
         sqlx::query_as("SELECT * FROM downloads WHERE id = ?1")
@@ -152,18 +189,28 @@ pub async fn import_download(
     // sharing the same disk blocks and deleting the source would free nothing.
     let force_copy = dl.zef_added != 0;
 
+    if let Some(h) = progress {
+        h.report(&ProgressUpdate {
+            phase: "importing".into(),
+            total: video_files.len(),
+            done: 0,
+            current: None,
+        })
+        .await;
+    }
+
     let outcome = if force == Some(ForceKind::Series) {
-        import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy).await?
+        import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     } else if force == Some(ForceKind::Film) {
-        import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy).await?
+        import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     } else {
         // Auto-detect: if any filename (or its parent folders) looks like an
         // episode, treat the download as a series.
         let any_episode = video_files.iter().any(|p| parse_episode(p).is_some());
         if any_episode {
-            import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy).await?
+            import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
         } else {
-            import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy).await?
+            import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
         }
     };
 
@@ -801,11 +848,13 @@ async fn import_as_films(
     title_override: Option<&str>,
     description_override: Option<&str>,
     force_copy: bool,
+    progress: Option<&ProgressHandle>,
 ) -> ApiResult<ImportOutcome> {
     let films_dir = data_dir.join("films");
     std::fs::create_dir_all(&films_dir).ok();
     let mut count = 0;
     let mut film_ids = Vec::new();
+    let total = files.len();
     for f in files {
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mkv").to_lowercase();
         let uuid = Uuid::new_v4().to_string();
@@ -823,6 +872,15 @@ async fn import_as_films(
 
         if !link_or_copy(f, &dest, force_copy).await {
             return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
+        }
+        if let Some(h) = progress {
+            h.report(&ProgressUpdate {
+                phase: "importing".into(),
+                total,
+                done: count + 1,
+                current: f.file_name().map(|s| s.to_string_lossy().to_string()),
+            })
+            .await;
         }
         let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
         let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
@@ -858,6 +916,7 @@ async fn import_as_series(
     title_override: Option<&str>,
     description_override: Option<&str>,
     force_copy: bool,
+    progress: Option<&ProgressHandle>,
 ) -> ApiResult<ImportOutcome> {
     if files.is_empty() {
         return Err(ApiError::bad_request("No episode files found"));
@@ -941,6 +1000,15 @@ async fn import_as_series(
 
         if !link_or_copy(f, &dest, force_copy).await {
             return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
+        }
+        if let Some(h) = progress {
+            h.report(&ProgressUpdate {
+                phase: "importing".into(),
+                total: files.len(),
+                done: count + 1,
+                current: f.file_name().map(|s| s.to_string_lossy().to_string()),
+            })
+            .await;
         }
 
         sqlx::query(
@@ -1451,7 +1519,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 1);
@@ -1500,7 +1568,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Movie.Pack.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 2);
@@ -1537,7 +1605,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Show.Name.S01.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 0);
@@ -1596,7 +1664,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Show.Name.S01.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        let outcome = import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.series_imported, 2);
@@ -1631,6 +1699,7 @@ mod tests {
             None,
             None,
             Some("Драма о инкассаторе".into()),
+            None,
         )
         .await
         .expect("import");
@@ -1665,7 +1734,7 @@ mod tests {
         set_cleanup_days(&pool, 2).await;
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file, 1).await;
 
-        import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
 
@@ -1710,7 +1779,7 @@ mod tests {
         // Added directly in qBittorrent: never scheduled for removal.
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file, 0).await;
 
-        import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("import");
 
@@ -1748,7 +1817,7 @@ mod tests {
         set_cleanup_days(&pool, 2).await;
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file, 1).await;
 
-        import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("first import");
         let (after,): (Option<String>,) =
@@ -1761,7 +1830,7 @@ mod tests {
 
         // Admin disables retention and re-imports → the schedule is dropped.
         set_cleanup_days(&pool, 0).await;
-        import_download(&pool, &data_dir, "ffprobe", id, None, None, None)
+        import_download(&pool, &data_dir, "ffprobe", id, None, None, None, None)
             .await
             .expect("second import");
         let (after,): (Option<String>,) =

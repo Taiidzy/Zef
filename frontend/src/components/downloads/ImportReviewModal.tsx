@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { FiUpload } from 'react-icons/fi'
 import { api } from '../../services/api'
-import type { ImportOutcome, ImportPreview } from '../../types'
-import { Button, Modal, ModalFooter, ModalHeader, Spinner } from '../ui'
+import type { ImportJob, ImportPreview } from '../../types'
+import { Button, Modal, ModalFooter, ModalHeader, ProgressBar, Spinner } from '../ui'
 
 export default function ImportReviewModal({
   open,
@@ -22,11 +22,14 @@ export default function ImportReviewModal({
   const [description, setDescription] = useState('')
   const [kind, setKind] = useState<'auto' | 'film' | 'series'>('auto')
   const [loading, setLoading] = useState(false)
-  const [importing, setImporting] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [error, setError] = useState('')
   const [posterFile, setPosterFile] = useState<File | null>(null)
   const [posterPreview, setPosterPreview] = useState<string | null>(null)
+  // Once started, the job runs on the server; we poll until it is done.
+  const [job, setJob] = useState<ImportJob | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const jobIdRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -37,6 +40,8 @@ export default function ImportReviewModal({
     setDescription('')
     setPosterFile(null)
     setPosterPreview(null)
+    setJob(null)
+    jobIdRef.current = null
     api
       .get<ImportPreview>(`/downloads/${hash}/preview`)
       .then((p) => {
@@ -48,6 +53,59 @@ export default function ImportReviewModal({
       .finally(() => setLoading(false))
   }, [open, hash])
 
+  // Poll the job while it runs. Also fires after the first "start" tick.
+  useEffect(() => {
+    if (jobIdRef.current === null) return
+    let alive = true
+    const finish = async (job: ImportJob) => {
+      // Attach the chosen poster to everything the import created, reusing
+      // the same endpoint the library editor uses.
+      if (posterFile) {
+        const ids = [...job.film_ids, ...job.series_ids]
+        for (const id of ids) {
+          const mediaType = job.film_ids.includes(id) ? 'films' : 'serials'
+          const fd = new FormData()
+          fd.append('poster', posterFile)
+          await api.post(`/${mediaType}/${id}/poster`, fd).catch(() => {})
+        }
+      }
+      if (!alive) return
+      onImported()
+      onClose()
+    }
+    const tick = async () => {
+      const id = jobIdRef.current
+      if (id === null) return
+      try {
+        const j = await api.get<ImportJob>(`/downloads/jobs/${id}`)
+        if (!alive) return
+        setJob(j)
+        if (j.status === 'done') {
+          await finish(j)
+          return
+        }
+        if (j.status === 'error') {
+          setError(j.error || 'Ошибка импорта')
+          setJob(null)
+          jobIdRef.current = null
+          return
+        }
+        if (j.status === 'running') {
+          timer = window.setTimeout(tick, 1000)
+        }
+      } catch {
+        if (!alive) return
+        timer = window.setTimeout(tick, 1000)
+      }
+    }
+    let timer = window.setTimeout(tick, 500)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [starting])
+
   const onFile = (f: File | undefined) => {
     if (!f) return
     setPosterFile(f)
@@ -55,52 +113,60 @@ export default function ImportReviewModal({
   }
 
   const confirm = async () => {
-    setImporting(true)
+    setStarting(true)
     setError('')
     try {
       // Send the title only when the user edited it: an untouched suggestion
       // lets the backend derive a proper title per file (movie packs) or from
       // the show folder instead of applying one label to everything.
       const edited = preview != null && title.trim() !== preview.suggested_title.trim()
-      const outcome = await api.post<ImportOutcome>(`/downloads/${hash}/import`, {
+      const res = await api.post<{ job_id: number }>(`/downloads/${hash}/import`, {
         kind: kind === 'auto' ? undefined : kind,
         title: edited && title.trim() ? title.trim() : undefined,
         description: description.trim() ? description.trim() : undefined,
       })
-
-      // Attach the chosen poster to everything that was just imported, reusing
-      // the same endpoint the library editor uses.
-      if (posterFile) {
-        const ids = [...outcome.film_ids, ...outcome.series_ids]
-        for (const id of ids) {
-          const mediaType = outcome.film_ids.includes(id) ? 'films' : 'serials'
-          const fd = new FormData()
-          fd.append('poster', posterFile)
-          await api.post(`/${mediaType}/${id}/poster`, fd)
-        }
-      }
-
-      onImported()
-      onClose()
+      jobIdRef.current = res.job_id
+      // The effect above picks up the job id and starts polling.
+      setStarting(false)
+      setStarting(true)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Ошибка импорта')
-    } finally {
-      setImporting(false)
+      setStarting(false)
     }
   }
+
+  const running = job?.status === 'running'
 
   return (
     <Modal open={open} onClose={onClose} size="max-w-2xl">
       <ModalHeader
-        title="Проверка импорта"
+        title={running ? 'Импорт идёт…' : 'Проверка импорта'}
         subtitle={name}
         onClose={onClose}
       />
       <div className="p-5 flex flex-col gap-4 min-h-0 flex-1">
         {loading ? (
           <div className="flex justify-center py-14"><Spinner size={28} /></div>
-        ) : error && !preview ? (
+        ) : error && !preview && !running ? (
           <div className="text-sm text-accent-400 bg-accent-500/10 border border-accent-500/25 rounded-xl px-3.5 py-2.5">{error}</div>
+        ) : running && job ? (
+          <>
+            <div className="rounded-xl bg-black/20 px-4 py-3.5">
+              <div className="flex items-center justify-between text-sm mb-2">
+                <span className="font-medium text-white">Копирование файлов в библиотеку</span>
+                <span className="text-ink-400 text-xs">
+                  {job.files_done} / {job.total_files}
+                </span>
+              </div>
+              <ProgressBar value={job.total_files > 0 ? (job.files_done / job.total_files) * 100 : 0} />
+              {job.current_file && (
+                <div className="mt-2 text-xs text-ink-400 truncate">{job.current_file}</div>
+              )}
+            </div>
+            <p className="text-xs text-ink-500">
+              Импорт выполняется на сервере — можно закрыть страницу, он продолжится.
+            </p>
+          </>
         ) : preview ? (
           <>
             <div className="grid sm:grid-cols-[1fr_10rem] gap-3">
@@ -170,15 +236,21 @@ export default function ImportReviewModal({
           </>
         ) : null}
 
-        {error && preview && (
+        {error && preview && !running && (
           <div className="text-sm text-accent-400 bg-accent-500/10 border border-accent-500/25 rounded-xl px-3.5 py-2.5">{error}</div>
         )}
       </div>
       <ModalFooter>
-        <Button variant="ghost" onClick={onClose}>Отмена</Button>
-        <Button variant="primary" onClick={confirm} loading={importing} disabled={loading || !preview}>
-          Подтвердить импорт
-        </Button>
+        {!running ? (
+          <>
+            <Button variant="ghost" onClick={onClose}>Отмена</Button>
+            <Button variant="primary" onClick={confirm} loading={starting} disabled={loading || !preview}>
+              Начать импорт
+            </Button>
+          </>
+        ) : (
+          <Button variant="ghost" onClick={onClose}>Свернуть</Button>
+        )}
       </ModalFooter>
     </Modal>
   )
