@@ -59,6 +59,8 @@ pub struct ProgressUpdate {
     pub total: usize,
     pub done: usize,
     pub current: Option<String>,
+    /// `film`/`series` — set on the first report; `None` later means "keep".
+    pub kind: Option<String>,
 }
 
 /// Writes progress into an `import_jobs` row. Cheap enough to call after
@@ -73,14 +75,15 @@ impl ProgressHandle {
     pub async fn report(&self, u: &ProgressUpdate) {
         let _ = sqlx::query(
             "UPDATE import_jobs
-             SET phase = ?1, total_files = ?2, files_done = ?3, current_file = ?4,
-                 updated_at = datetime('now')
-             WHERE id = ?5",
+             SET phase = COALESCE(?1, phase), total_files = ?2, files_done = ?3,
+                 current_file = ?4, kind = COALESCE(?5, kind), updated_at = datetime('now')
+             WHERE id = ?6",
         )
         .bind(&u.phase)
         .bind(u.total as i64)
         .bind(u.done as i64)
         .bind(&u.current)
+        .bind(&u.kind)
         .bind(self.job_id)
         .execute(&self.pool)
         .await;
@@ -177,10 +180,6 @@ pub async fn import_download(
     let resolved = resolve_video_files(pool, data_dir, &dl).await?;
     let video_files = &resolved.files;
 
-    // Validate every source before creating a link or database row. This keeps
-    // a corrupt download from producing a partial library import.
-    validate_video_files(ffprobe_path, video_files).await?;
-
     let torrent_name = dl.name.as_str();
     let root = resolved.root.as_path();
 
@@ -189,29 +188,31 @@ pub async fn import_download(
     // sharing the same disk blocks and deleting the source would free nothing.
     let force_copy = dl.zef_added != 0;
 
+    // Decide the media kind (forced, or auto-detected from filenames) so the
+    // progress UI can label counts as films vs episodes.
+    let is_series = match force {
+        Some(ForceKind::Series) => true,
+        Some(ForceKind::Film) => false,
+        None => video_files.iter().any(|p| parse_episode(p).is_some()),
+    };
+    let kind = Some(if is_series { "series" } else { "film" }.to_string());
+
+    let total = video_files.len();
     if let Some(h) = progress {
-        h.report(&ProgressUpdate {
-            phase: "importing".into(),
-            total: video_files.len(),
-            done: 0,
-            current: None,
-        })
-        .await;
+        h.report(&ProgressUpdate { phase: "validating".into(), total, done: 0, current: None, kind: kind.clone() })
+            .await;
+    }
+    validate_video_files(ffprobe_path, video_files, progress, kind.clone()).await?;
+
+    if let Some(h) = progress {
+        h.report(&ProgressUpdate { phase: "importing".into(), total, done: 0, current: None, kind: kind.clone() })
+            .await;
     }
 
-    let outcome = if force == Some(ForceKind::Series) {
+    let outcome = if is_series {
         import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
-    } else if force == Some(ForceKind::Film) {
-        import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     } else {
-        // Auto-detect: if any filename (or its parent folders) looks like an
-        // episode, treat the download as a series.
-        let any_episode = video_files.iter().any(|p| parse_episode(p).is_some());
-        if any_episode {
-            import_as_series(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
-        } else {
-            import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
-        }
+        import_as_films(pool, data_dir, ffprobe_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     };
 
     let state = if outcome.films_imported + outcome.series_imported > 0 {
@@ -286,11 +287,27 @@ pub async fn preview_download(
     })
 }
 
-async fn validate_video_files(ffprobe_path: &str, files: &[PathBuf]) -> ApiResult<()> {
-    for file in files {
+async fn validate_video_files(
+    ffprobe_path: &str,
+    files: &[PathBuf],
+    progress: Option<&ProgressHandle>,
+    kind: Option<String>,
+) -> ApiResult<()> {
+    let total = files.len();
+    for (i, file) in files.iter().enumerate() {
         ffprobe::probe(ffprobe_path, file).await.map_err(|e| {
             ApiError::bad_request(format!("Video validation failed for {}: {e}", file.display()))
         })?;
+        if let Some(h) = progress {
+            h.report(&ProgressUpdate {
+                phase: "validating".into(),
+                total,
+                done: i + 1,
+                current: file.file_name().map(|s| s.to_string_lossy().to_string()),
+                kind: kind.clone(),
+            })
+            .await;
+        }
     }
     Ok(())
 }
@@ -879,6 +896,7 @@ async fn import_as_films(
                 total,
                 done: count + 1,
                 current: f.file_name().map(|s| s.to_string_lossy().to_string()),
+                kind: None,
             })
             .await;
         }
@@ -1007,6 +1025,7 @@ async fn import_as_series(
                 total: files.len(),
                 done: count + 1,
                 current: f.file_name().map(|s| s.to_string_lossy().to_string()),
+                kind: None,
             })
             .await;
         }
@@ -1840,5 +1859,50 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(after, None, "retention 0 must cancel pending cleanup");
+    }
+
+    #[tokio::test]
+    async fn series_import_progress_records_kind_and_episode_counts() {
+        if !have_ffmpeg() {
+            eprintln!("skipping: ffmpeg/ffprobe not available");
+            return;
+        }
+        let tmp = TempDir::new("import-progress-series");
+        let dl_dir = tmp.path().join("downloads");
+        let root = dl_dir.join("Show.Name.S01");
+        let first = root.join("Season 1/01 - Pilot.mkv");
+        make_video(&first);
+        for rel in ["Season 1/02 - Second.mkv", "Season 2/01.mkv"] {
+            let dest = root.join(rel);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(&first, &dest).unwrap();
+        }
+        let data_dir = tmp.path().join("data");
+
+        let pool = test_pool().await;
+        let id = insert_download(&pool, "Show.Name.S01.1080p", &dl_dir, &root).await;
+
+        let job = sqlx::query("INSERT INTO import_jobs (download_id, status) VALUES (?1, 'running')")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let job_id = job.last_insert_rowid();
+        let handle = ProgressHandle { pool: pool.clone(), job_id };
+
+        import_download(&pool, &data_dir, "ffprobe", id, None, None, None, Some(&handle))
+            .await
+            .expect("import");
+
+        let (kind, total, done): (Option<String>, i64, i64) = sqlx::query_as(
+            "SELECT kind, total_files, files_done FROM import_jobs WHERE id = ?1",
+        )
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kind.as_deref(), Some("series"), "kind must be series");
+        assert_eq!(total, 3, "3 episodes in the job");
+        assert_eq!(done, 3, "all episodes reported");
     }
 }

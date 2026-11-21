@@ -234,20 +234,24 @@ export default function Downloads() {
           <div className="flex items-center gap-2 text-sm font-medium text-white">
             <Spinner size={15} /> Импорт идёт…
           </div>
-          {jobs.data.map((j) => (
-            <div key={j.id} className="glass rounded-2xl px-4 py-3.5">
-              <div className="flex items-center justify-between gap-3 text-sm mb-2">
-                <span className="font-medium text-white truncate">{j.download_name}</span>
-                <span className="text-ink-400 text-xs shrink-0">
-                  {j.files_done} / {j.total_files} файлов
-                </span>
+          {jobs.data.map((j) => {
+            const unit = j.kind === 'series' ? 'серий' : j.kind === 'film' ? 'фильмов' : 'файлов'
+            const phase = j.phase === 'validating' ? 'Проверка файлов…' : 'Копирование в библиотеку'
+            return (
+              <div key={j.id} className="glass rounded-2xl px-4 py-3.5">
+                <div className="flex items-center justify-between gap-3 text-sm mb-2">
+                  <span className="font-medium text-white truncate">{j.download_name}</span>
+                  <span className="text-ink-400 text-xs shrink-0">
+                    {j.files_done} / {j.total_files} {unit}
+                  </span>
+                </div>
+                <ProgressBar value={j.total_files > 0 ? (j.files_done / j.total_files) * 100 : 0} />
+                <div className="mt-2 text-xs text-ink-400 truncate">
+                  {j.phase === 'validating' ? phase : j.current_file || phase}
+                </div>
               </div>
-              <ProgressBar value={j.total_files > 0 ? (j.files_done / j.total_files) * 100 : 0} />
-              <div className="mt-2 text-xs text-ink-400 truncate">
-                {j.current_file || 'Подготовка…'}
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
 

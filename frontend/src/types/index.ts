@@ -194,6 +194,8 @@ export interface ImportJob {
   download_name: string
   status: 'running' | 'done' | 'error'
   phase: string | null
+  /** 'film' | 'series' once the importer has decided. */
+  kind: 'film' | 'series' | null
   total_files: number
   files_done: number
   current_file: string | null

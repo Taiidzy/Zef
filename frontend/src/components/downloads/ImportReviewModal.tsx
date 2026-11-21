@@ -136,6 +136,8 @@ export default function ImportReviewModal({
   }
 
   const running = job?.status === 'running'
+  const unitLabel = job?.kind === 'series' ? 'серий' : job?.kind === 'film' ? 'фильмов' : 'файлов'
+  const phaseTitle = job?.phase === 'validating' ? 'Проверка файлов…' : 'Копирование в библиотеку'
 
   return (
     <Modal open={open} onClose={onClose} size="max-w-2xl">
@@ -153,9 +155,9 @@ export default function ImportReviewModal({
           <>
             <div className="rounded-xl bg-black/20 px-4 py-3.5">
               <div className="flex items-center justify-between text-sm mb-2">
-                <span className="font-medium text-white">Копирование файлов в библиотеку</span>
+                <span className="font-medium text-white">{phaseTitle}</span>
                 <span className="text-ink-400 text-xs">
-                  {job.files_done} / {job.total_files}
+                  {job.files_done} / {job.total_files} {unitLabel}
                 </span>
               </div>
               <ProgressBar value={job.total_files > 0 ? (job.files_done / job.total_files) * 100 : 0} />

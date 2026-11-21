@@ -22,6 +22,8 @@ pub struct ImportJobView {
     pub download_name: String,
     pub status: String,
     pub phase: Option<String>,
+    /// `film`/`series` once the importer has decided (null during resolve).
+    pub kind: Option<String>,
     pub total_files: i64,
     pub files_done: i64,
     pub current_file: Option<String>,
@@ -44,6 +46,7 @@ fn row_to_view(row: sqlx::sqlite::SqliteRow) -> ImportJobView {
         download_name: row.get("name"),
         status: row.get("status"),
         phase: row.get("phase"),
+        kind: row.get("kind"),
         total_files: row.get("total_files"),
         files_done: row.get("files_done"),
         current_file: row.get("current_file"),
@@ -130,7 +133,7 @@ pub async fn start_import(
 pub async fn get_job(pool: &SqlitePool, id: i64) -> ApiResult<ImportJobView> {
     let row = sqlx::query(
         "SELECT ij.id, ij.download_id, d.hash, d.name,
-                ij.status, ij.phase, ij.total_files, ij.files_done, ij.current_file,
+                ij.status, ij.phase, ij.kind, ij.total_files, ij.files_done, ij.current_file,
                 ij.film_ids, ij.series_ids, ij.error, ij.created_at, ij.updated_at
          FROM import_jobs ij LEFT JOIN downloads d ON d.id = ij.download_id
          WHERE ij.id = ?1",
@@ -147,7 +150,7 @@ pub async fn get_job(pool: &SqlitePool, id: i64) -> ApiResult<ImportJobView> {
 pub async fn active_jobs(pool: &SqlitePool) -> ApiResult<Vec<ImportJobView>> {
     let rows = sqlx::query(
         "SELECT ij.id, ij.download_id, d.hash, d.name,
-                ij.status, ij.phase, ij.total_files, ij.files_done, ij.current_file,
+                ij.status, ij.phase, ij.kind, ij.total_files, ij.files_done, ij.current_file,
                 ij.film_ids, ij.series_ids, ij.error, ij.created_at, ij.updated_at
          FROM import_jobs ij LEFT JOIN downloads d ON d.id = ij.download_id
          WHERE ij.status = 'running' ORDER BY ij.created_at DESC",
