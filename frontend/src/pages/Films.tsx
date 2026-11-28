@@ -7,13 +7,7 @@ import { useApi } from '../hooks/useApi'
 import type { Film } from '../types'
 import { Button, Chip, EmptyState, Poster, Skeleton } from '../components/ui'
 import { PosterCard } from '../components/media/PosterCard'
-
-function fmtDuration(sec: number | null | undefined) {
-  if (!sec) return ''
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  return h > 0 ? `${h} ч ${m} мин` : `${m} мин`
-}
+import { fmtContainer, fmtDuration } from '../services/format'
 
 type SortKey = 'recent' | 'title' | 'year'
 
@@ -142,8 +136,10 @@ export default function Films() {
                   {f.duration_seconds && (
                     <span className="text-xs text-ink-400">{fmtDuration(f.duration_seconds)}</span>
                   )}
-                  {f.container_format && (
-                    <span className="text-[11px] text-ink-500 uppercase">{f.container_format}</span>
+                  {f.container_format && fmtContainer(f.container_format) && (
+                    <span className="text-[11px] text-ink-500 uppercase">
+                      {fmtContainer(f.container_format)}
+                    </span>
                   )}
                 </div>
               </div>

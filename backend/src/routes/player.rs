@@ -7,7 +7,7 @@ use crate::services::media;
 use crate::services::streaming::{self, QualityOption};
 use crate::services::settings;
 use crate::state::AppState;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -45,9 +45,27 @@ struct PlaybackInfo {
     width: Option<u32>,
     height: Option<u32>,
     qualities: Vec<QualityOption>,
+    /// Prepared VOD HLS master playlist. Empty when no import-time package
+    /// exists (legacy rows); the stream selection then falls back to the
+    /// original file.
     master_url: String,
-    transcoding_enabled: bool,
+    /// Progressive delivery of the original file with HTTP Range support.
+    direct_url: String,
+    /// MIME type of the original file (used for `<source type>`).
+    direct_content_type: String,
+    /// An import-time HLS package exists and `/hls/...` will answer.
+    hls_ready: bool,
+    /// The original file can be decoded by browsers without transcoding.
     direct_play: bool,
+    /// Server-side verdict on what to actually play: `"hls"`, `"file"` or
+    /// `null` when no playable stream can be offered.
+    stream_type: Option<&'static str>,
+    /// URL of the selected stream; matches `stream_type`.
+    stream_url: Option<String>,
+    /// MIME type of the selected stream (`application/vnd.apple.mpegurl` for
+    /// HLS so Safari can fall back to native playback).
+    stream_mime: Option<String>,
+    transcoding_enabled: bool,
     playback_mode: String,
     /// Display title (film title, or series title for an episode).
     title: Option<String>,
@@ -77,12 +95,68 @@ async fn playback_info(
     let source = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
     let probe = ffprobe::probe(&state.config.ffprobe_path, &source).await?;
     let prepared = prepared_path(&state, &media_type, &media_id).await?;
-    // A library item is playable only after its import-time VOD package has
-    // been finalised. Legacy rows may still direct-play, but never transcode.
-    let direct_play = prepared.is_some();
-    let qualities = if prepared.is_some() { vec![QualityOption { label: "Original".into(), height: probe.height, copy: true, bandwidth: 5_000_000 }] } else { Vec::new() };
+    let hls_ready = prepared.is_some();
+
+    // A library item is playable once either its import-time VOD package has
+    // been finalised, or the original file is something browsers decode
+    // natively. Legacy rows that were imported before HLS preparation can
+    // still be served through the Range-capable file route.
+    let direct_play = source_is_direct_playable(&source, &probe);
+    let direct_url = format!("/api/player/file/{media_type}/{media_id}");
+    let direct_content_type = content_type_for(&source).to_string();
+
+    let qualities = if hls_ready {
+        crate::services::variants::list_variants(&state, &media_type, &media_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| QualityOption {
+                label: v.label,
+                height: v.height,
+                copy: v.is_original,
+                bandwidth: v.bandwidth,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let transcoding = settings::transcoding(&state.pool, &state.config).await?;
     let playback_mode = settings::get(&state.pool, settings::KEY_PLAYBACK_MODE)
         .await?.unwrap_or_else(|| "auto".into());
+    let master_url = if hls_ready {
+        format!("/api/player/hls/{media_type}/{media_id}/master.m3u8")
+    } else {
+        String::new()
+    };
+
+    // Decide the stream the client should use. The server owns this choice so
+    // the settings ("Автоматически", "Предпочитать Direct Play", "Предпочитать
+    // транскодирование", "Транскодирование выкл.") actually reach playback
+    // instead of being a frontend-only decoration.
+    //
+    // `allow_hls` respects the transcoding switch, but never at the cost of
+    // leaving a file that only the VOD package can play without a stream.
+    let allow_hls = hls_ready && (transcoding.enabled || !direct_play);
+    let prefer_direct = match playback_mode.as_str() {
+        "transcode" => false,
+        // Auto and "prefer direct play" both start from the cheapest source:
+        // the original file costs no server CPU and seeks instantly.
+        _ => true,
+    };
+    let (stream_type, stream_url, stream_mime) = if prefer_direct && direct_play {
+        (Some("file"), Some(direct_url.clone()), Some(direct_content_type.clone()))
+    } else if allow_hls {
+        (
+            Some("hls"),
+            Some(master_url.clone()),
+            Some("application/vnd.apple.mpegurl".into()),
+        )
+    } else if direct_play {
+        (Some("file"), Some(direct_url.clone()), Some(direct_content_type.clone()))
+    } else {
+        (None, None, None)
+    };
 
     // Metadata for the player header and (for episodes) season/episode
     // navigation.
@@ -95,17 +169,46 @@ async fn playback_info(
         width: probe.width,
         height: probe.height,
         qualities,
-        master_url: format!(
-            "/api/player/hls/{media_type}/{media_id}/master.m3u8"
-        ),
-        transcoding_enabled: false,
+        master_url,
+        direct_url,
+        direct_content_type,
+        hls_ready,
         direct_play,
+        stream_type,
+        stream_url,
+        stream_mime,
+        transcoding_enabled: transcoding.enabled,
         playback_mode,
         title,
         subtitle,
         seasons,
     };
     Ok(Json(json!(info)).into_response())
+}
+
+/// Whether browsers can play the original file as-is (progressive download
+/// with HTTP Range). Container and every elementary stream must be decodable.
+fn source_is_direct_playable(source: &std::path::Path, probe: &ffprobe::MediaProbe) -> bool {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm" | "ogv" | "ogg") {
+        return false;
+    }
+    // Without a video stream there is nothing to watch, whatever the codecs are.
+    if probe.videos().next().is_none() {
+        return false;
+    }
+    let video_ok = probe
+        .videos()
+        .all(|v| matches!(v.codec_name.as_deref(), Some("h264" | "avc1" | "vp8" | "vp9" | "av01")));
+    // A file without an audio track is still watchable.
+    let audio_ok = probe
+        .audios()
+        .all(|a| matches!(a.codec_name.as_deref(), Some("aac" | "mp3" | "opus" | "vorbis")));
+    video_ok && audio_ok
 }
 
 async fn metadata_for(
@@ -228,78 +331,136 @@ async fn stream_file_route(
     req: Request<Body>,
 ) -> ApiResult<Response> {
     let source = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
+    let is_head = req.method() == axum::http::Method::HEAD;
     let range = req
         .headers()
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let len = std::fs::metadata(&source).map_err(|e| ApiError::Io(e))?.len();
+    let len = tokio::fs::metadata(&source)
+        .await
+        .map_err(ApiError::Io)?
+        .len();
     let ctype = content_type_for(&source);
 
-    let Some(range) = range else {
-        // Full file response.
-        let body = tokio::fs::read(&source).await?;
-        let mut resp = Response::new(Body::from(body));
+    let base_headers = |resp: &mut Response| {
         resp.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_str(ctype).unwrap());
         resp.headers_mut()
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        resp.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    };
+
+    // No Range header: the complete representation.
+    let Some(range) = range else {
+        let mut resp = Response::new(if is_head {
+            Body::empty()
+        } else {
+            ranged_body(source, 0, len).await?
+        });
+        base_headers(&mut resp);
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
         return Ok(resp);
     };
 
-    // Parse a single byte range: bytes=start-end
-    if !range.starts_with("bytes=") {
-        return Err(ApiError::bad_request("Invalid Range header"));
-    }
-    let spec = &range["bytes=".len()..];
-    let (start, end) = if let Some((a, b)) = spec.split_once('-') {
-        let start: u64 = a.trim().parse().map_err(|_| ApiError::bad_request("Invalid range"))?;
-        let end: u64 = if b.trim().is_empty() {
-            len - 1
-        } else {
-            b.trim().parse::<u64>().map_err(|_| ApiError::bad_request("Invalid range"))?.min(len - 1)
-        };
-        (start, end)
-    } else {
-        return Err(ApiError::bad_request("Invalid Range header"));
+    let Some((start, end)) = parse_range(&range, len) else {
+        // RFC 9110: an unsatisfiable range answers 416, never 400, otherwise
+        // browsers abort the whole progressive download instead of retrying.
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        resp.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{len}")).unwrap(),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        return Ok(resp);
     };
 
-    if start >= len || end < start {
-        return Err(ApiError::bad_request("Invalid range"));
-    }
-
     let count = end - start + 1;
-    let file = std::fs::File::open(&source).map_err(|e| ApiError::Io(e))?;
-    let mut buf = vec![0u8; count as usize];
-    let n = read_at(&file, &mut buf, start)?;
-    buf.truncate(n);
-
-    let content_range = format!("bytes {start}-{end}/{len}");
-    let body_len = buf.len();
-    let mut resp = Response::new(Body::from(buf));
+    let mut resp = Response::new(if is_head {
+        Body::empty()
+    } else {
+        ranged_body(source, start, count).await?
+    });
     *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    base_headers(&mut resp);
     resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_str(ctype).unwrap());
+        .insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).unwrap());
     resp.headers_mut()
-        .insert(header::CONTENT_RANGE, HeaderValue::from_str(&content_range).unwrap());
-    resp.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
-    resp.headers_mut()
-        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(count));
     Ok(resp)
 }
 
-#[cfg(unix)]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.read_at(buf, offset)
+/// Parse a byte range against a representation of `len` bytes.
+/// Supported forms: `bytes=a-b`, `bytes=a-`, `bytes=-suffix`.
+/// Returns `None` when the range is unsatisfiable or malformed, which the
+/// caller maps to HTTP 416. For multi-range requests only the first range is
+/// served, which RFC 9110 §14.1.1 explicitly allows.
+fn parse_range(spec: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = spec.trim();
+    let rest = spec.strip_prefix("bytes=")?;
+    let rest = rest.split(',').next()?.trim();
+    if len == 0 {
+        return None;
+    }
+    let (start_s, end_s) = rest.split_once('-')?;
+    if start_s.is_empty() {
+        // Suffix range: the last N bytes.
+        let n: u64 = end_s.trim().parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(n);
+        return Some((start, len - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        len - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
 }
 
-#[cfg(not(unix))]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = file.try_clone()?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read(buf)
+/// Stream `count` bytes of `path` starting at `offset` without ever holding
+/// more than one chunk in memory. The previous implementation read the whole
+/// requested range into a `Vec`, which meant a browser probe of `bytes=0-`
+/// allocated the entire file.
+async fn ranged_body(
+    path: std::path::PathBuf,
+    offset: u64,
+    count: u64,
+) -> ApiResult<Body> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+    let mut file = tokio::fs::File::open(&path).await.map_err(ApiError::Io)?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).await.map_err(ApiError::Io)?;
+    }
+    let stream = futures::stream::unfold((file, count), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let take = remaining.min(128 * 1024);
+        let mut buf = vec![0u8; take as usize];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (file, remaining - n as u64),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    });
+    Ok(Body::from_stream(stream))
 }

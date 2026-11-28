@@ -24,8 +24,44 @@ export function fmtEta(seconds: number | null) {
 export function fmtDuration(seconds: number | null | undefined) {
   if (!seconds || seconds <= 0) return null
   const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  return h > 0 ? `${h} ч ${m} мин` : `${m} мин`
+  const m = Math.ceil((seconds % 3600) / 60)
+  if (h > 0) return m > 0 ? `${h} ч ${m} мин` : `${h} ч`
+  return `${Math.max(m, 1)} мин`
+}
+
+/**
+ * Minimum watched position before a title counts as resumable: skip the
+ * opening seconds, but keep the rule proportional to the runtime so short
+ * files can resume too (30s for a feature film, 10% down to a 5s floor).
+ */
+export function resumeThreshold(duration?: number | null) {
+  return Math.max(5, Math.min(30, duration ? duration * 0.1 : 30))
+}
+
+/** "Where you stopped" — seconds under a minute, minutes above it. */
+export function fmtResumePos(seconds: number) {
+  if (seconds < 60) return `${Math.max(1, Math.floor(seconds))} с`
+  return `${Math.floor(seconds / 60)} мин`
+}
+
+/**
+ * ffprobe `format_name` lists every alias of the container
+ * ("mov,mp4,m4a,3gp,3g2,mj2"); collapse it to one short user-facing label.
+ */
+export function fmtContainer(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const s = raw.toLowerCase()
+  if (s.includes('matroska')) return 'MKV'
+  if (s.includes('webm')) return 'WEBM'
+  if (s.includes('mp4')) return 'MP4'
+  if (s.includes('avi')) return 'AVI'
+  if (s.includes('mpegts') || s.includes('mpeg-ts')) return 'MPEG-TS'
+  if (s.includes('mpeg')) return 'MPEG'
+  if (s.includes('ogg')) return 'OGG'
+  if (s.includes('flac')) return 'FLAC'
+  if (s.includes('wav')) return 'WAV'
+  const first = raw.split(',')[0].trim()
+  return first ? first.toUpperCase() : null
 }
 
 export function fmtTime(t: number) {

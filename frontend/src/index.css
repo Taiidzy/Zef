@@ -328,6 +328,14 @@ select.field option {
   display: none;
 }
 
+/* Horizontal scrollers that should not show a scrollbar (bottom nav). */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* ------------------------------------------------------------------ */
 /*  Scrollbar                                                          */
 /* ------------------------------------------------------------------ */

@@ -9,13 +9,7 @@ import type { Film, WatchProgress } from '../types'
 import { Button, Chip, ConfirmDialog, Poster, Skeleton } from '../components/ui'
 import EditMediaModal from '../components/content/EditMediaModal'
 import ConvertModal from '../components/media/ConvertModal'
-
-function fmtDuration(sec: number | null | undefined) {
-  if (!sec) return ''
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  return h > 0 ? `${h} ч ${m} мин` : `${m} мин`
-}
+import { fmtContainer, fmtDuration, fmtResumePos, resumeThreshold } from '../services/format'
 
 export default function FilmDetail() {
   const { id = '' } = useParams()
@@ -56,7 +50,10 @@ export default function FilmDetail() {
     )
   }
 
-  const resumePos = p && !p.completed && p.position_seconds > 30 ? p.position_seconds : 0
+  const resumePos =
+    p && !p.completed && p.position_seconds > resumeThreshold(p.duration_seconds)
+      ? p.position_seconds
+      : 0
 
   const handleDelete = async () => {
     setDeleting(true)
@@ -96,8 +93,8 @@ export default function FilmDetail() {
             <div className="flex-1 min-w-0 self-center">
               <div className="flex items-center gap-2 mb-3 flex-wrap">
                 {f.year && <Chip tone="accent">{f.year}</Chip>}
-                {f.container_format && (
-                  <Chip tone="neutral">{f.container_format}</Chip>
+                {f.container_format && fmtContainer(f.container_format) && (
+                  <Chip tone="neutral">{fmtContainer(f.container_format)}</Chip>
                 )}
                 {f.duration_seconds && (
                   <span className="text-sm text-ink-300">{fmtDuration(f.duration_seconds)}</span>
@@ -119,7 +116,7 @@ export default function FilmDetail() {
               </div>
               {resumePos > 0 && (
                 <p className="mt-3 text-xs text-ink-400">
-                  Вы остановились на {Math.floor(resumePos / 60)} мин
+                  Вы остановились на {fmtResumePos(resumePos)}
                 </p>
               )}
 

@@ -93,3 +93,28 @@ export const api = {
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
   del: <T>(path: string, body?: unknown) => request<T>(path, { method: 'DELETE', body }),
 }
+
+/**
+ * Fire-and-forget POST used on page unload. `navigator.sendBeacon` cannot set
+ * headers, so the CSRF token would be missing and the backend would answer
+ * 403 — `fetch(..., { keepalive: true })` carries the header and is still
+ * sent after the document goes away.
+ */
+export function postKeepalive(path: string, body: unknown) {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (csrf) headers['X-CSRF-Token'] = csrf
+  const init: RequestInit = {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    credentials: 'same-origin',
+    keepalive: true,
+  }
+  try {
+    void fetch('/api' + path, init).catch(() => {
+      /* page is closing; nothing useful left to do */
+    })
+  } catch {
+    /* ignore */
+  }
+}

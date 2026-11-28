@@ -79,9 +79,23 @@ export interface PlaybackInfo {
   width: number | null
   height: number | null
   qualities: QualityOption[]
+  /** Import-time VOD HLS master playlist ("" when no package exists yet). */
   master_url: string
-  transcoding_enabled: boolean
+  /** Progressive delivery of the original file with HTTP Range support. */
+  direct_url: string
+  /** MIME type of the original file (`<source type>` for progressive play). */
+  direct_content_type: string
+  /** An import-time HLS package exists and `/player/hls/...` will answer. */
+  hls_ready: boolean
+  /** The original file is decodable by browsers without transcoding. */
   direct_play: boolean
+  /** Server-side stream verdict: `"hls"`, `"file"` or `null` (nothing playable). */
+  stream_type: 'hls' | 'file' | null
+  /** URL of the selected stream; matches `stream_type`. */
+  stream_url: string | null
+  /** MIME type of the selected stream. */
+  stream_mime: string | null
+  transcoding_enabled: boolean
   playback_mode: 'auto' | 'direct_play' | 'transcode'
   /** Display title (film title, or series title for an episode). */
   title: string | null

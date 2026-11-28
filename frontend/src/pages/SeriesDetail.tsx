@@ -9,6 +9,7 @@ import type { EpisodeL, SeriesDetail, WatchProgress } from '../types'
 import { Button, Chip, ConfirmDialog, EmptyState, Poster, ProgressBar, Skeleton } from '../components/ui'
 import EditMediaModal from '../components/content/EditMediaModal'
 import ConvertModal from '../components/media/ConvertModal'
+import { resumeThreshold } from '../services/format'
 
 function fmtDuration(sec: number | null | undefined) {
   if (!sec) return ''
@@ -68,7 +69,7 @@ export default function SeriesDetailPage() {
     for (const season of seasons) {
       for (const ep of season.episodes) {
         const p = progressMap[ep.id]
-        if (p && !p.completed && p.position_seconds > 30) {
+        if (p && !p.completed && p.position_seconds > resumeThreshold(p.duration_seconds)) {
           if (!best || (p.last_watched_at || '') > (best.last || '')) {
             best = { ep, last: p.last_watched_at }
           }
