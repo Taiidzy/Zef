@@ -37,7 +37,8 @@ fn safe_name(name: &str) -> ApiResult<String> {
 }
 fn root(state: &AppState, id: &str) -> PathBuf { state.data_dir.join("uploads").join(id) }
 
-async fn create(State(state): State<Arc<AppState>>, Json(req): Json<Create>) -> ApiResult<(StatusCode, Json<Created>)> {
+async fn create(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Json(req): Json<Create>) -> ApiResult<(StatusCode, Json<Created>)> {
+    if !auth.user.is_admin() { return Err(ApiError::Forbidden); }
     let filename = safe_name(&req.filename)?;
     if !(1..=MAX_FILE_SIZE).contains(&req.total_size) { return Err(ApiError::bad_request("File size exceeds upload limit")); }
     if let Some(k) = req.kind.as_deref() { if !matches!(k, "film" | "series") { return Err(ApiError::bad_request("Invalid media kind")); } }
@@ -79,13 +80,15 @@ async fn free_bytes(path: PathBuf) -> ApiResult<i64> {
 async fn session(pool: &sqlx::SqlitePool, id: &str) -> ApiResult<(String,i64,i64,i64,String,Option<String>)> {
     sqlx::query_as("SELECT filename,total_size,chunk_size,chunks_total,status,error FROM upload_sessions WHERE id=?1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
 }
-async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Json<UploadStatus>> {
+async fn status(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<String>) -> ApiResult<Json<UploadStatus>> {
+    if !auth.user.is_admin() { return Err(ApiError::Forbidden); }
     let (filename,total_size,chunk_size,chunks_total,state_name,error) = session(&state.pool,&id).await?;
     let received_chunks: Vec<i64> = sqlx::query_scalar("SELECT chunk_index FROM upload_chunks WHERE upload_id=?1 ORDER BY chunk_index").bind(&id).fetch_all(&state.pool).await?;
     let received_bytes: i64 = sqlx::query_scalar("SELECT received_bytes FROM upload_sessions WHERE id=?1").bind(&id).fetch_one(&state.pool).await?;
     Ok(Json(UploadStatus { id,filename,total_size,chunk_size,chunks_total,received_bytes,status:state_name,received_chunks,error }))
 }
-async fn put_chunk(State(state): State<Arc<AppState>>, Path((id,index)): Path<(String,i64)>, body: Bytes) -> ApiResult<StatusCode> {
+async fn put_chunk(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path((id,index)): Path<(String,i64)>, body: Bytes) -> ApiResult<StatusCode> {
+    if !auth.user.is_admin() { return Err(ApiError::Forbidden); }
     let (_filename,total,chunk_size,chunks,status,_error) = session(&state.pool,&id).await?;
     if status != "uploading" { return Err(ApiError::bad_request("Upload is not accepting chunks")); }
     if index < 0 || index >= chunks { return Err(ApiError::bad_request("Invalid chunk index")); }
@@ -128,7 +131,8 @@ async fn put_chunk(State(state): State<Arc<AppState>>, Path((id,index)): Path<(S
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn complete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+async fn complete(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    if !auth.user.is_admin() { return Err(ApiError::Forbidden); }
     let (filename,total,chunk_size,chunks,status,_error) = session(&state.pool,&id).await?;
     if status != "uploading" { return Err(ApiError::bad_request("Upload cannot be completed")); }
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upload_chunks WHERE upload_id=?1").bind(&id).fetch_one(&state.pool).await?;
@@ -137,27 +141,112 @@ async fn complete(State(state): State<Arc<AppState>>, Path(id): Path<String>) ->
         return Err(ApiError::bad_request("Insufficient storage to assemble upload; chunks were retained for resume"));
     }
     sqlx::query("UPDATE upload_sessions SET status='assembling',updated_at=datetime('now') WHERE id=?1 AND status='uploading'").bind(&id).execute(&state.pool).await?;
-    let upload_root = root(&state,&id); let assembled = upload_root.join(&filename);
+    let upload_root = root(&state,&id);
+    let _ = chunk_size; // persisted for resume/status; assembly uses ordered chunks.
+
+    // Phase 1: assemble the chunks. A failure hands the session back to the
+    // client — the parts are retained and `complete` can simply be retried,
+    // so the session must not die (and must not sit forever as `assembling`
+    // either; `reap_stale` watches abandoned rows).
+    if let Err(e) = assemble(&upload_root, &filename, total, chunks).await {
+        let _ = sqlx::query("UPDATE upload_sessions SET status='uploading',updated_at=datetime('now') WHERE id=?1 AND status='assembling'")
+            .bind(&id).execute(&state.pool).await;
+        return Err(e);
+    }
+
+    // Phase 2: register the download and start the import. From here the
+    // session either reaches the import job (whose release hook flips it to
+    // `completed`/`failed` and drops the reservation) or must die immediately:
+    // a dead session never keeps its storage reservation.
+    let assembled = upload_root.join(&filename);
+    match register(&state, &id, &filename, total, &upload_root, &assembled).await {
+        Ok(job_id) => Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"upload_id": id,"job_id": job_id})))),
+        Err(e) => {
+            let _ = sqlx::query("UPDATE upload_sessions SET status='failed',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1")
+                .bind(&id).execute(&state.pool).await;
+            Err(e)
+        }
+    }
+}
+
+/// Concatenate the ordered part files into the final upload file and verify
+/// its size. Errors are recoverable: the caller returns the session to
+/// `uploading` so the client can retry with the chunks it already has.
+async fn assemble(upload_root: &FsPath, filename: &str, total: i64, chunks: i64) -> ApiResult<()> {
+    let assembled = upload_root.join(filename);
     let mut out = tokio::fs::File::create(&assembled).await?;
-    for index in 0..chunks { let mut part = tokio::fs::File::open(upload_root.join("chunks").join(format!("{index:09}.part"))).await?; tokio::io::copy(&mut part,&mut out).await?; }
+    for index in 0..chunks {
+        let mut part = tokio::fs::File::open(upload_root.join("chunks").join(format!("{index:09}.part"))).await?;
+        tokio::io::copy(&mut part, &mut out).await?;
+    }
     out.sync_all().await?;
-    if tokio::fs::metadata(&assembled).await?.len() as i64 != total { return Err(ApiError::External("Assembled upload size mismatch".into())); }
+    if tokio::fs::metadata(&assembled).await?.len() as i64 != total {
+        return Err(ApiError::External("Assembled upload size mismatch".into()));
+    }
+    Ok(())
+}
+
+/// Register the assembled file in `downloads` and hand it to the import
+/// pipeline. On success the session is `importing` and owned by the import
+/// job; on error the caller marks it `failed` and releases the reservation.
+async fn register(state: &Arc<AppState>, id: &str, filename: &str, total: i64, upload_root: &FsPath, assembled: &FsPath) -> ApiResult<i64> {
     let hash = format!("upload:{id}");
     let inserted = sqlx::query("INSERT INTO downloads (hash,name,save_path,content_path,status,progress,downloaded_size,total_size,download_speed,upload_speed,ratio,category,eta_seconds,seeds,leeches,zef_added,added_at,updated_at) VALUES (?1,?2,?3,?4,'completed',100,?5,?5,0,0,0,NULL,NULL,0,0,0,datetime('now'),datetime('now'))")
-        .bind(&hash).bind(&filename).bind(upload_root.to_string_lossy().to_string()).bind(assembled.to_string_lossy().to_string()).bind(total).execute(&state.pool).await?;
+        .bind(&hash).bind(filename).bind(upload_root.to_string_lossy().to_string()).bind(assembled.to_string_lossy().to_string()).bind(total).execute(&state.pool).await?;
     if inserted.rows_affected() != 1 { return Err(ApiError::External("Could not register upload".into())); }
-    sqlx::query("UPDATE upload_sessions SET status='importing',updated_at=datetime('now') WHERE id=?1").bind(&id).execute(&state.pool).await?;
-    let force = match sqlx::query_scalar::<_,Option<String>>("SELECT kind FROM upload_sessions WHERE id=?1").bind(&id).fetch_one(&state.pool).await?.as_deref() { Some("film") => Some(ForceKind::Film), Some("series") => Some(ForceKind::Series), _ => None };
-    let title: Option<String> = sqlx::query_scalar("SELECT title FROM upload_sessions WHERE id=?1").bind(&id).fetch_one(&state.pool).await?;
-    let description: Option<String> = sqlx::query_scalar("SELECT description FROM upload_sessions WHERE id=?1").bind(&id).fetch_one(&state.pool).await?;
-    let job_id = crate::services::import_jobs::start_import(&state,&hash,force,title,description).await?;
-    let _ = chunk_size; // persisted for resume/status; assembly uses ordered chunks.
-    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"upload_id": id,"job_id": job_id}))))
+    sqlx::query("UPDATE upload_sessions SET status='importing',updated_at=datetime('now') WHERE id=?1").bind(id).execute(&state.pool).await?;
+    let force = match sqlx::query_scalar::<_,Option<String>>("SELECT kind FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?.as_deref() { Some("film") => Some(ForceKind::Film), Some("series") => Some(ForceKind::Series), _ => None };
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?;
+    let description: Option<String> = sqlx::query_scalar("SELECT description FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?;
+    let job_id = crate::services::import_jobs::start_import(state,&hash,force,title,description).await?;
+    Ok(job_id)
 }
-async fn cancel(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+
+async fn cancel(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    if !auth.user.is_admin() { return Err(ApiError::Forbidden); }
     let (_,_,_,_,status,_) = session(&state.pool,&id).await?;
     if !matches!(status.as_str(), "uploading" | "failed") { return Err(ApiError::bad_request("Upload cannot be cancelled")); }
-    sqlx::query("UPDATE upload_sessions SET status='cancelled',updated_at=datetime('now') WHERE id=?1").bind(&id).execute(&state.pool).await?;
+    // Release the reservation explicitly: `cancelled` is terminal and must
+    // never contribute to the free-storage accounting again.
+    sqlx::query("UPDATE upload_sessions SET status='cancelled',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1").bind(&id).execute(&state.pool).await?;
     let _ = tokio::fs::remove_dir_all(root(&state,&id)).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Finalize abandoned sessions so their storage reservation never outlives
+/// them. Two classes: clients that walked away before `complete`, and
+/// `importing` sessions whose import job is already gone (including jobs
+/// killed by a backend restart before the release hook could run).
+pub async fn reap_stale(state: &Arc<AppState>) {
+    // Pre-import sessions untouched for a week are dead. The row stays as
+    // history; the reservation and the partial parts go away.
+    let abandoned: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM upload_sessions WHERE status IN ('uploading','assembling') AND updated_at < datetime('now','-7 days')")
+        .fetch_all(&state.pool).await.unwrap_or_default();
+    for id in abandoned {
+        let _ = sqlx::query("UPDATE upload_sessions SET status='failed',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1")
+            .bind(&id).execute(&state.pool).await;
+        let _ = tokio::fs::remove_dir_all(root(state, &id)).await;
+    }
+
+    // `importing` with no live job means the import is over (or never
+    // started). The one-hour grace covers the gap between the status flip
+    // and the job row insert inside `complete`.
+    let stuck: Vec<String> = sqlx::query_scalar(
+        "SELECT us.id FROM upload_sessions us
+         WHERE us.status = 'importing'
+           AND us.updated_at < datetime('now','-1 hour')
+           AND NOT EXISTS (
+             SELECT 1 FROM import_jobs j
+             JOIN downloads d ON d.id = j.download_id
+             WHERE d.hash = 'upload:' || us.id
+               AND j.status IN ('queued','running','paused'))")
+        .fetch_all(&state.pool).await.unwrap_or_default();
+    for id in stuck {
+        let import_state: Option<String> = sqlx::query_scalar("SELECT d.import_state FROM downloads d WHERE d.hash = ?1")
+            .bind(format!("upload:{id}")).fetch_optional(&state.pool).await.ok().flatten();
+        let status = if import_state.as_deref() == Some("imported") { "completed" } else { "failed" };
+        let _ = sqlx::query("UPDATE upload_sessions SET status=?1,reserved_bytes=0,updated_at=datetime('now') WHERE id=?2 AND status='importing'")
+            .bind(status).bind(&id).execute(&state.pool).await;
+    }
 }

@@ -9,7 +9,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::services::ffprobe;
-use crate::services::import_jobs::TaskControl;
+use crate::services::import_jobs::{TaskControl, TaskKind};
 use crate::services::media::preparer;
 use crate::services::settings;
 use crate::services::streaming;
@@ -294,7 +294,7 @@ pub async fn start_conversion(
     .await?;
     let job_id = res.last_insert_rowid();
 
-    let control = state.task_processes.begin(job_id);
+    let control = state.task_processes.begin(TaskKind::Variant, job_id);
     let st = state.clone();
     let hls = meta.hls.clone();
     let src_w = probe.width.unwrap_or(0);
@@ -303,7 +303,7 @@ pub async fn start_conversion(
             Ok(s) => s,
             Err(_) => {
                 state_cancelled(&st, job_id).await;
-                st.task_processes.finish(job_id);
+                st.task_processes.finish(TaskKind::Variant, job_id);
                 return;
             }
         };
@@ -357,7 +357,7 @@ pub async fn start_conversion(
         if control.cancelled() {
             let _ = tokio::fs::remove_dir_all(&tmp).await;
             state_cancelled(&st, job_id).await;
-            st.task_processes.finish(job_id);
+            st.task_processes.finish(TaskKind::Variant, job_id);
             drop(slot);
             return;
         }
@@ -417,7 +417,7 @@ pub async fn start_conversion(
                 .await;
             }
         }
-        st.task_processes.finish(job_id);
+        st.task_processes.finish(TaskKind::Variant, job_id);
         drop(slot);
     });
 

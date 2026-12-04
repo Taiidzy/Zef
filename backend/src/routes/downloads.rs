@@ -47,9 +47,13 @@ struct AddMagnetQuery {
 
 async fn add_magnet(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Query(q): Query<AddMagnetQuery>,
     Json(req): Json<AddMagnetRequest>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     if req.urls.is_empty() {
         return Err(ApiError::bad_request("No URLs provided"));
     }
@@ -59,8 +63,12 @@ async fn add_magnet(
 
 async fn add_file(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     mut mp: Multipart,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     let mut uploaded: Option<(String, Bytes)> = None;
     while let Some(field) = mp.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
         if field.name() == Some("file") {
@@ -78,16 +86,24 @@ async fn add_file(
 
 async fn pause(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     state.qb.pause(&[hash]).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 async fn resume(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     state.qb.resume(&[hash]).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -110,9 +126,13 @@ struct FilePriorityPayload {
 /// Set download priority for selected files (0 = skip, 1 = normal, …).
 async fn set_file_priority(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
     Json(req): Json<FilePriorityPayload>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     if req.ids.is_empty() {
         return Err(ApiError::bad_request("No file ids provided"));
     }
@@ -125,9 +145,30 @@ async fn set_file_priority(
 
 async fn delete_one(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
     Query(q): Query<DeleteDownloadRequest>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    // Zef only ever removes what it added itself. A torrent added by hand in
+    // the qBittorrent UI (an ISO, a seedbox sync, …) must be untouchable
+    // through Zef in *any* deletion scenario — and an unknown hash fails
+    // closed rather than reaching qBittorrent.
+    let zef_added: Option<i64> = sqlx::query_scalar("SELECT zef_added FROM downloads WHERE hash = ?1")
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await?;
+    match zef_added {
+        Some(1) => {}
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "This torrent was not added through Zef and cannot be deleted here",
+            ));
+        }
+        None => return Err(ApiError::NotFound),
+    }
     state.qb.delete(&[hash], q.delete_files.unwrap_or(false)).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -141,9 +182,13 @@ struct ImportPayload {
 
 async fn import_one(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
     Json(req): Json<ImportPayload>,
 ) -> ApiResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     let force = match req.kind.as_deref() {
         Some("film") => Some(ForceKind::Film),
         Some("series") => Some(ForceKind::Series),
@@ -186,8 +231,12 @@ async fn jobs_list(
 /// right away (guards: added by Zef and successfully imported).
 async fn cleanup_one(
     State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
     Path(hash): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     let dl: Option<Download> = sqlx::query_as("SELECT * FROM downloads WHERE hash = ?1")
         .bind(&hash)
         .fetch_optional(&state.pool)
@@ -209,7 +258,13 @@ async fn preview_import(
     Ok(Json(importer::preview_download(&state.pool, &state.data_dir, id).await?))
 }
 
-async fn sync_now(State(state): State<Arc<AppState>>) -> ApiResult<axum::http::StatusCode> {
+async fn sync_now(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+) -> ApiResult<axum::http::StatusCode> {
+    if !auth.user.is_admin() {
+        return Err(crate::error::ApiError::Forbidden);
+    }
     sync_downloads(&state).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

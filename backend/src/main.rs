@@ -67,6 +67,7 @@ async fn main() {
     // Background maintenance tasks.
     spawn_sync(state.clone());
     spawn_download_cleanup(state.clone());
+    spawn_upload_reaper(state.clone());
     services::transcoder::spawn_reaper(state.clone());
     tokio::spawn(services::transcoder::log_startup_state(state.clone()));
 
@@ -122,6 +123,20 @@ fn spawn_download_cleanup(state: Arc<state::AppState>) {
         loop {
             interval.tick().await;
             services::cleanup::run_due(&state).await;
+        }
+    });
+}
+
+/// Hourly finalization of abandoned upload sessions: releases storage
+/// reservations of clients that never came back and of `importing` rows
+/// whose import job is already gone. The first tick runs immediately, so
+/// rows left behind by an older version are healed at startup.
+fn spawn_upload_reaper(state: Arc<state::AppState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            routes::uploads::reap_stale(&state).await;
         }
     });
 }

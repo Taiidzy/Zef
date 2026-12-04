@@ -30,11 +30,22 @@ impl TaskEvents {
     pub fn changed(&self, id: i64) { let _ = self.0.send(id); }
 }
 
+/// Which table a job id came from. `import_jobs` and `variant_jobs` are
+/// separate AUTOINCREMENT sequences that both start at 1, so a bare id is not
+/// unique across them: without this discriminator a pause on import job #3
+/// could signal the process group of variant job #3 (and one `finish` would
+/// evict the other's control).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TaskKind {
+    Import,
+    Variant,
+}
+
 /// Lifetime-bound process ownership. A process group is registered only while
 /// its owning Tokio Child exists, so task controls never discover a PID by
 /// name and cannot target a recycled PID.
 #[derive(Clone, Default)]
-pub struct TaskProcesses(Arc<Mutex<HashMap<i64, Arc<TaskControl>>>>);
+pub struct TaskProcesses(Arc<Mutex<HashMap<(TaskKind, i64), Arc<TaskControl>>>>);
 
 pub struct TaskControl {
     paused: AtomicBool,
@@ -45,13 +56,13 @@ pub struct TaskControl {
 }
 
 impl TaskProcesses {
-    pub fn begin(&self, id: i64) -> Arc<TaskControl> {
+    pub fn begin(&self, kind: TaskKind, id: i64) -> Arc<TaskControl> {
         let control = Arc::new(TaskControl { paused: AtomicBool::new(false), cancelled: AtomicBool::new(false), pgid: Mutex::new(None), changed: tokio::sync::Notify::new(), finished: tokio::sync::Notify::new() });
-        self.0.lock().expect("task process mutex").insert(id, control.clone());
+        self.0.lock().expect("task process mutex").insert((kind, id), control.clone());
         control
     }
-    pub fn get(&self, id: i64) -> Option<Arc<TaskControl>> { self.0.lock().ok()?.get(&id).cloned() }
-    pub fn finish(&self, id: i64) { if let Some(control) = self.0.lock().expect("task process mutex").remove(&id) { control.finished.notify_waiters(); } }
+    pub fn get(&self, kind: TaskKind, id: i64) -> Option<Arc<TaskControl>> { self.0.lock().ok()?.get(&(kind, id)).cloned() }
+    pub fn finish(&self, kind: TaskKind, id: i64) { if let Some(control) = self.0.lock().expect("task process mutex").remove(&(kind, id)) { control.finished.notify_waiters(); } }
 }
 
 impl TaskControl {
@@ -178,12 +189,15 @@ pub async fn start_import(
     let job_id = res.last_insert_rowid();
     emit(&state.pool, &state.task_events, job_id).await;
 
-    let control = state.task_processes.begin(job_id);
+    let control = state.task_processes.begin(TaskKind::Import, job_id);
     let st = state.clone();
     let download_id = dl.id;
+    // Upload-backed imports own a storage reservation on their session; the
+    // release hook below must know which session to finalize.
+    let upload_sid = dl.hash.as_deref().and_then(|h| h.strip_prefix("upload:")).map(str::to_owned);
     tokio::spawn(async move {
-        let permit = match IMPORT_PERMIT.clone().acquire_owned().await { Ok(p) => p, Err(_) => return };
-        if control.wait_ready().await.is_err() { state_cancelled(&st, job_id).await; st.task_processes.finish(job_id); return; }
+        let permit = match IMPORT_PERMIT.clone().acquire_owned().await { Ok(p) => p, Err(_) => { release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await; return } };
+        if control.wait_ready().await.is_err() { state_cancelled(&st, job_id).await; release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await; st.task_processes.finish(TaskKind::Import, job_id); return; }
         let _ = sqlx::query("UPDATE import_jobs SET status='running', phase='validating', updated_at=datetime('now') WHERE id=?1 AND status='queued'")
             .bind(job_id).execute(&st.pool).await;
         emit(&st.pool, &st.task_events, job_id).await;
@@ -230,11 +244,35 @@ pub async fn start_import(
                 emit(&st.pool, &st.task_events, job_id).await;
             }
         }}
-        st.task_processes.finish(job_id);
+        // Terminal outcome reached: release the upload reservation (no-op
+        // for torrent-backed imports and for already-finalized sessions).
+        release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await;
+        st.task_processes.finish(TaskKind::Import, job_id);
         drop(permit);
     });
 
     Ok(job_id)
+}
+
+/// An upload-backed import holds a storage reservation on its session while
+/// `importing`; a terminal outcome (imported, failed or cancelled) flips the
+/// session to a real terminal state and drops the reservation. Torrent-backed
+/// downloads have no session and are a no-op. The `status='importing'` guard
+/// keeps a concurrently cancelled session from being resurrected.
+async fn release_upload_session(pool: &SqlitePool, download_id: i64, upload_sid: Option<&str>) {
+    let Some(sid) = upload_sid else { return };
+    let import_state: Option<String> = sqlx::query_scalar("SELECT import_state FROM downloads WHERE id=?1")
+        .bind(download_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let status = if import_state.as_deref() == Some("imported") { "completed" } else { "failed" };
+    let _ = sqlx::query("UPDATE upload_sessions SET status=?1,reserved_bytes=0,updated_at=datetime('now') WHERE id=?2 AND status='importing'")
+        .bind(status)
+        .bind(sid)
+        .execute(pool)
+        .await;
 }
 
 async fn state_cancelled(state: &AppState, job_id: i64) {
@@ -333,5 +371,108 @@ mod tests {
         let active = active_jobs(&pool).await.expect("active");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, job_id);
+    }
+
+    /// Seed an upload session in `importing` holding a reservation.
+    async fn seed_upload_session(pool: &SqlitePool, id: &str, reserved: i64) {
+        sqlx::query(
+            "INSERT INTO upload_sessions (id, filename, total_size, chunk_size, chunks_total, status, reserved_bytes)
+             VALUES (?1, 'movie.mkv', 100, 8, 2, 'importing', ?2)",
+        )
+        .bind(id)
+        .bind(reserved)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn session_state(pool: &SqlitePool, id: &str) -> (String, i64) {
+        sqlx::query_as("SELECT status, reserved_bytes FROM upload_sessions WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn import_and_variant_controls_do_not_collide() {
+        let pool = pool().await;
+        let _ = pool;
+        let processes = TaskProcesses::default();
+
+        // Both AUTOINCREMENT sequences start at 1: job id 1 exists twice.
+        let import = processes.begin(TaskKind::Import, 1);
+        let variant = processes.begin(TaskKind::Variant, 1);
+        assert!(
+            !std::ptr::eq(Arc::as_ptr(&import), Arc::as_ptr(&variant)),
+            "the same id must map to two distinct controls"
+        );
+
+        // Finishing the import job must not evict the variant job's control:
+        // otherwise a later pause on the variant returns 404, and before the
+        // fix it could even signal the wrong process group.
+        processes.finish(TaskKind::Import, 1);
+        assert!(processes.get(TaskKind::Import, 1).is_none());
+        assert!(
+            processes.get(TaskKind::Variant, 1).is_some(),
+            "variant control must survive an import job finishing"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_finalizes_a_successful_upload_import() {
+        let pool = pool().await;
+        seed_upload_session(&pool, "up-ok", 1_075_895_740).await;
+        let dl = sqlx::query(
+            "INSERT INTO downloads (name, hash, status, progress, import_state) VALUES ('Movie', 'upload:up-ok', 'completed', 100, 'imported')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        release_upload_session(&pool, dl.last_insert_rowid(), Some("up-ok")).await;
+
+        let (status, reserved) = session_state(&pool, "up-ok").await;
+        assert_eq!(status, "completed", "successful import must reach a terminal state");
+        assert_eq!(reserved, 0, "reservation must be released");
+    }
+
+    #[tokio::test]
+    async fn release_fails_a_broken_upload_import() {
+        let pool = pool().await;
+        seed_upload_session(&pool, "up-bad", 42).await;
+        let dl = sqlx::query(
+            "INSERT INTO downloads (name, hash, status, progress) VALUES ('Movie', 'upload:up-bad', 'completed', 100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        release_upload_session(&pool, dl.last_insert_rowid(), Some("up-bad")).await;
+
+        let (status, reserved) = session_state(&pool, "up-bad").await;
+        assert_eq!(status, "failed");
+        assert_eq!(reserved, 0, "a dead session must not keep its reservation");
+    }
+
+    #[tokio::test]
+    async fn release_ignores_torrent_backed_imports_and_final_sessions() {
+        let pool = pool().await;
+        // A torrent-backed import has no session at all: None must be a no-op.
+        seed_upload_session(&pool, "up-other", 7).await;
+        release_upload_session(&pool, 1, None).await;
+        let (status, reserved) = session_state(&pool, "up-other").await;
+        assert_eq!(status, "importing");
+        assert_eq!(reserved, 7);
+
+        // A session the client already cancelled must not be resurrected.
+        sqlx::query("UPDATE upload_sessions SET status = 'cancelled', reserved_bytes = 0 WHERE id = 'up-other'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        release_upload_session(&pool, 1, Some("up-other")).await;
+        let (status, reserved) = session_state(&pool, "up-other").await;
+        assert_eq!(status, "cancelled");
+        assert_eq!(reserved, 0);
     }
 }

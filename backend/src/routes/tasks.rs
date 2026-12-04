@@ -5,7 +5,7 @@
 //! a full broadcast buffer, or an older server that has no retained event log.
 
 use crate::error::ApiResult;
-use crate::services::import_jobs::{self, ImportJobView};
+use crate::services::import_jobs::{self, ImportJobView, TaskKind};
 use crate::state::AppState;
 use axum::{extract::{Path, State}, http::StatusCode, response::sse::{Event, KeepAlive, Sse}, Json};
 use futures::{stream, StreamExt};
@@ -33,22 +33,25 @@ async fn transition(state: &AppState, id: i64, from: &[&str], to: &str) -> ApiRe
     Ok(())
 }
 
-async fn pause(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    let control = state.task_processes.get(id).ok_or(crate::error::ApiError::NotFound)?;
+async fn pause(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    if !auth.user.is_admin() { return Err(crate::error::ApiError::Forbidden); }
+    let control = state.task_processes.get(TaskKind::Import, id).ok_or(crate::error::ApiError::NotFound)?;
     control.pause()?;
     transition(&state, id, &["queued", "running"], "paused").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn resume(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    let control = state.task_processes.get(id).ok_or(crate::error::ApiError::NotFound)?;
+async fn resume(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    if !auth.user.is_admin() { return Err(crate::error::ApiError::Forbidden); }
+    let control = state.task_processes.get(TaskKind::Import, id).ok_or(crate::error::ApiError::NotFound)?;
     control.resume()?;
     transition(&state, id, &["paused"], "running").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn cancel(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    let control = state.task_processes.get(id).ok_or(crate::error::ApiError::NotFound)?;
+async fn cancel(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    if !auth.user.is_admin() { return Err(crate::error::ApiError::Forbidden); }
+    let control = state.task_processes.get(TaskKind::Import, id).ok_or(crate::error::ApiError::NotFound)?;
     control.cancel()?;
     transition(&state, id, &["queued", "running", "paused"], "cancelled").await?;
     Ok(StatusCode::NO_CONTENT)

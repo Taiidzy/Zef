@@ -87,7 +87,10 @@ pub struct QbClient {
     pool: SqlitePool,
     config: Arc<Config>,
     http: reqwest::Client,
-    sid: Mutex<Option<String>>,
+    /// (base url, session cookie). The url is part of the key so that
+    /// changing `qb_url` in settings never reuses a cookie issued by the
+    /// previous server.
+    sid: Mutex<Option<(String, String)>>,
 }
 
 fn encode_form(fields: &[(&str, &str)]) -> String {
@@ -147,18 +150,25 @@ impl QbClient {
     }
 
     async fn sid(&self) -> ApiResult<String> {
+        let creds = self.creds().await?;
+        let url = creds.url.trim_end_matches('/').to_string();
         {
             let guard = self.sid.lock().await;
-            if let Some(s) = guard.as_ref() {
-                return Ok(s.clone());
+            if let Some((sid_url, cookie)) = guard.as_ref()
+                && *sid_url == url
+            {
+                return Ok(cookie.clone());
             }
         }
+        // No cookie yet, or `qb_url` changed since the last login: the old
+        // cookie was issued by another server and must not be reused.
         self.login().await
     }
 
     async fn login(&self) -> ApiResult<String> {
         let creds = self.creds().await?;
-        let login_url = format!("{}/api/v2/auth/login", creds.url.trim_end_matches('/'));
+        let base = creds.url.trim_end_matches('/').to_string();
+        let login_url = format!("{base}/api/v2/auth/login");
         let body = encode_form(&[
             ("username", creds.username.as_str()),
             ("password", creds.password.as_str()),
@@ -199,7 +209,7 @@ impl QbClient {
         let sid = cookie.ok_or_else(|| {
             ApiError::External("qBittorrent did not return a session cookie".into())
         })?;
-        *self.sid.lock().await = Some(sid.clone());
+        *self.sid.lock().await = Some((base, sid.clone()));
         Ok(sid)
     }
 
@@ -210,34 +220,73 @@ impl QbClient {
         Ok((sid, referer))
     }
 
+    /// Drop a specific session cookie — and only if it is still the cached
+    /// one, so a concurrent re-login is not clobbered.
+    async fn invalidate(&self, sid: &str) {
+        let mut guard = self.sid.lock().await;
+        if guard.as_ref().is_some_and(|(_, cookie)| cookie == sid) {
+            *guard = None;
+        }
+    }
+
+    /// Send an authorized request, re-authenticating exactly once when
+    /// qBittorrent rejects the cached session. `build` receives the session
+    /// cookie and referer of the current attempt.
+    async fn send_authorized(
+        &self,
+        action: &str,
+        build: impl Fn(&str, &str) -> reqwest::RequestBuilder,
+    ) -> ApiResult<reqwest::Response> {
+        let (sid, referer) = self.auth_header().await?;
+        let resp = build(&sid, &referer)
+            .send()
+            .await
+            .map_err(|e| ApiError::External(format!("qb {action}: {e}")))?;
+        if !matches!(resp.status().as_u16(), 401 | 403) {
+            return Ok(resp);
+        }
+        // The cached session died — qBittorrent was restarted or upgraded
+        // and invalidated the cookie. Drop exactly that cookie and retry
+        // once with a fresh login instead of failing every operation until
+        // Zef itself is restarted.
+        self.invalidate(&sid).await;
+        let (sid, referer) = self.auth_header().await?;
+        let resp = build(&sid, &referer)
+            .send()
+            .await
+            .map_err(|e| ApiError::External(format!("qb {action}: {e}")))?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            return Err(ApiError::External(format!(
+                "qb {action}: session rejected after re-login ({})",
+                resp.status()
+            )));
+        }
+        Ok(resp)
+    }
+
     async fn post_form(&self, action: &str, fields: &[(&str, &str)]) -> ApiResult<reqwest::Response> {
         let creds = self.creds().await?;
         let url = format!("{}/api/v2/{action}", creds.url.trim_end_matches('/'));
-        let (sid, referer) = self.auth_header().await?;
         let body = encode_form(fields);
-        self.http
-            .post(&url)
-            .header("Cookie", &sid)
-            .header("Referer", &referer)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| ApiError::External(format!("qb {action}: {e}")))
+        self.send_authorized(action, |sid, referer| {
+            self.http
+                .post(&url)
+                .header("Cookie", sid)
+                .header("Referer", referer)
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(body.clone())
+        })
+        .await
     }
 
     pub async fn check_health(&self) -> ApiResult<String> {
         let creds = self.creds().await?;
         let url = format!("{}/api/v2/app/version", creds.url.trim_end_matches('/'));
-        let (sid, referer) = self.auth_header().await?;
         let resp = self
-            .http
-            .get(&url)
-            .header("Cookie", &sid)
-            .header("Referer", &referer)
-            .send()
-            .await
-            .map_err(|e| ApiError::External(format!("qb unreachable: {e}")))?;
+            .send_authorized("health", |sid, referer| {
+                self.http.get(&url).header("Cookie", sid).header("Referer", referer)
+            })
+            .await?;
         let text = resp.text().await.unwrap_or_default();
         if text.trim().is_empty() {
             return Err(ApiError::External("qBittorrent returned empty version".into()));
@@ -251,15 +300,11 @@ impl QbClient {
             "{}/api/v2/torrents/info?filter=all",
             creds.url.trim_end_matches('/')
         );
-        let (sid, referer) = self.auth_header().await?;
         let resp = self
-            .http
-            .get(&url)
-            .header("Cookie", &sid)
-            .header("Referer", &referer)
-            .send()
-            .await
-            .map_err(|e| ApiError::External(format!("qb torrents: {e}")))?;
+            .send_authorized("torrents", |sid, referer| {
+                self.http.get(&url).header("Cookie", sid).header("Referer", referer)
+            })
+            .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -297,25 +342,26 @@ impl QbClient {
     ) -> ApiResult<()> {
         let creds = self.creds().await?;
         let url = format!("{}/api/v2/torrents/add", creds.url.trim_end_matches('/'));
-        let (sid, referer) = self.auth_header().await?;
-        let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name(filename.to_string())
-            .mime_str("application/x-bittorrent")
-            .unwrap();
-        let mut form = reqwest::multipart::Form::new().part("torrents", part);
-        form = form.text("tags", ZEF_TAG.to_string());
-        if let Some(c) = category {
-            form = form.text("category", c.to_string());
-        }
         let resp = self
-            .http
-            .post(&url)
-            .header("Cookie", &sid)
-            .header("Referer", &referer)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ApiError::External(format!("qb add file: {e}")))?;
+            .send_authorized("add file", |sid, referer| {
+                // Rebuilt per attempt: a retry must not reuse a consumed
+                // multipart body.
+                let part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(filename.to_string())
+                    .mime_str("application/x-bittorrent")
+                    .unwrap();
+                let mut form = reqwest::multipart::Form::new().part("torrents", part);
+                form = form.text("tags", ZEF_TAG.to_string());
+                if let Some(c) = category {
+                    form = form.text("category", c.to_string());
+                }
+                self.http
+                    .post(&url)
+                    .header("Cookie", sid)
+                    .header("Referer", referer)
+                    .multipart(form)
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(ApiError::External(format!("qb add file failed: {}", resp.status())));
         }
@@ -330,15 +376,15 @@ impl QbClient {
             creds.url.trim_end_matches('/'),
             hash
         );
-        let (sid, referer) = self.auth_header().await?;
         let resp = self
-            .http
-            .get(&url)
-            .header("Cookie", &sid)
-            .header("Referer", &referer)
-            .send()
-            .await
-            .map_err(|e| ApiError::External(format!("qb files: {e}")))?;
+            .send_authorized("files", |sid, referer| {
+                self.http.get(&url).header("Cookie", sid).header("Referer", referer)
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ApiError::External(format!("qb files: http {status}")));
+        }
         let data: Vec<TorrentFile> = resp
             .json()
             .await
@@ -455,6 +501,9 @@ mod tests {
         Legacy,
         /// qBittorrent 5.2+: HTTP 204 + empty body + `QBT_SID_<port>` cookie.
         Modern,
+        /// Issues a new cookie per login, then rejects the first session with
+        /// 403 — simulating a qBittorrent restart that invalidated it.
+        Expiring,
     }
 
     /// A minimal fake qBittorrent web API that records the `Cookie` header it
@@ -464,13 +513,18 @@ mod tests {
         addr: SocketAddr,
         kind: MockKind,
         seen_cookie: Arc<std::sync::Mutex<Option<String>>>,
+        logins: Arc<std::sync::Mutex<u32>>,
     }
 
     impl MockQb {
-        async fn spawn(kind: MockKind, seen_cookie: Arc<std::sync::Mutex<Option<String>>>) -> SocketAddr {
+        async fn spawn(
+            kind: MockKind,
+            seen_cookie: Arc<std::sync::Mutex<Option<String>>>,
+            logins: Arc<std::sync::Mutex<u32>>,
+        ) -> SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let qb = MockQb { listener, addr, kind, seen_cookie };
+            let qb = MockQb { listener, addr, kind, seen_cookie, logins };
             tokio::spawn(async move {
                 qb.serve().await;
             });
@@ -481,14 +535,16 @@ mod tests {
             let kind = self.kind;
             let cookie_name = format!("QBT_SID_{}", self.addr.port());
             let seen_cookie = self.seen_cookie.clone();
+            let logins = self.logins.clone();
             loop {
                 let Ok((sock, _)) = self.listener.accept().await else {
                     break;
                 };
                 let seen_cookie = seen_cookie.clone();
                 let cookie_name = cookie_name.clone();
+                let logins = logins.clone();
                 tokio::spawn(async move {
-                    handle_conn(sock, kind, &cookie_name, &seen_cookie).await;
+                    handle_conn(sock, kind, &cookie_name, &seen_cookie, &logins).await;
                 });
             }
         }
@@ -499,6 +555,7 @@ mod tests {
         kind: MockKind,
         cookie_name: &str,
         seen_cookie: &Arc<std::sync::Mutex<Option<String>>>,
+        logins: &Arc<std::sync::Mutex<u32>>,
     ) {
         let (request_line, headers, _body) = read_http_request(&mut sock).await;
         let path = request_line
@@ -510,6 +567,11 @@ mod tests {
             .unwrap_or("/");
 
         if path == "/api/v2/auth/login" {
+            let n = {
+                let mut count = logins.lock().unwrap();
+                *count += 1;
+                *count
+            };
             // Distinguish the two response formats that the fix must accept.
             match kind {
                 MockKind::Legacy => {
@@ -531,20 +593,41 @@ mod tests {
                     )
                     .await;
                 }
+                MockKind::Expiring => {
+                    let cookie = format!("SID=token{n}; path=/; HttpOnly");
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Set-Cookie", &cookie)],
+                        b"Ok.",
+                    )
+                    .await;
+                }
             }
         } else if path == "/api/v2/torrents/info" {
             // For requirement 4: the session cookie must be forwarded.
             if let Some(cookie) = headers.get("cookie") {
                 *seen_cookie.lock().unwrap() = Some(cookie.clone());
             }
-            let body = br#"[{"hash":"0123456789abcdef0123456789abcdef","name":"Big Buck Bunny"}]"#;
-            write_http_response(
-                &mut sock,
-                "200 OK",
-                &[("Content-Type", "application/json")],
-                body,
-            )
-            .await;
+            // The first session was invalidated by a "restart": reject it so
+            // the client must re-login and retry.
+            let stale = kind == MockKind::Expiring
+                && headers
+                    .get("cookie")
+                    .map(|c| c.contains("token1"))
+                    .unwrap_or(false);
+            if stale {
+                write_http_response(&mut sock, "403 Forbidden", &[], b"").await;
+            } else {
+                let body = br#"[{"hash":"0123456789abcdef0123456789abcdef","name":"Big Buck Bunny"}]"#;
+                write_http_response(
+                    &mut sock,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    body,
+                )
+                .await;
+            }
         } else {
             write_http_response(&mut sock, "404 Not Found", &[], b"").await;
         }
@@ -592,6 +675,7 @@ mod tests {
     /// Serializes tests that mutate process-global environment variables.
     static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
+    /// Serialized under ENV_LOCK; single-threaded writes to env vars.
     async fn run_integration(kind: MockKind) {
         let _guard = ENV_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
@@ -600,7 +684,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
 
         let seen_cookie = Arc::new(std::sync::Mutex::new(None));
-        let addr = MockQb::spawn(kind, seen_cookie.clone()).await;
+        let logins = Arc::new(std::sync::Mutex::new(0));
+        let addr = MockQb::spawn(kind, seen_cookie.clone(), logins).await;
 
         // Serialized under ENV_LOCK; single-threaded writes to env vars.
         unsafe {
@@ -609,14 +694,119 @@ mod tests {
             std::env::set_var("QBITTORRENT_PASSWORD", "secret");
         }
 
+        let client = QbClient::new(memory_pool().await, test_config());
+
+        // Requirement 5: the full path — login, cookie forwarding, and the
+        // actual torrent-list synchronization — must succeed.
+        let torrents = client.torrents().await.expect("torrent sync should succeed");
+        assert_eq!(torrents.len(), 1, "expected one torrent from mock");
+        assert_eq!(torrents[0].name, "Big Buck Bunny");
+
+        // Requirement 4: the session cookie must be sent on the torrents request.
+        let sent = seen_cookie.lock().unwrap().clone();
+        let sent = sent.expect("session cookie was not forwarded to torrents request");
+        match kind {
+            MockKind::Legacy => assert!(sent.contains("SID="), "expected legacy cookie in request, got {sent:?}"),
+            MockKind::Modern => assert!(sent.contains("QBT_SID_"), "expected modern cookie in request, got {sent:?}"),
+            MockKind::Expiring => unreachable!("run_integration is only used for legacy/modern"),
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_qb_auth_and_torrent_sync() {
+        run_integration(MockKind::Modern).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_qb_auth_and_torrent_sync() {
+        run_integration(MockKind::Legacy).await;
+    }
+
+    /// A qBittorrent restart invalidates the cookie Zef cached. Before the
+    /// fix the SID was written once and never refreshed, so every download
+    /// operation failed until Zef itself was restarted.
+    #[tokio::test]
+    async fn expired_session_is_re_logged_in_automatically() {
+        let _guard = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let seen_cookie = Arc::new(std::sync::Mutex::new(None));
+        let logins = Arc::new(std::sync::Mutex::new(0));
+        let addr = MockQb::spawn(MockKind::Expiring, seen_cookie.clone(), logins.clone()).await;
+
+        unsafe {
+            std::env::set_var("QBITTORRENT_URL", format!("http://{addr}"));
+            std::env::set_var("QBITTORRENT_USERNAME", "admin");
+            std::env::set_var("QBITTORRENT_PASSWORD", "secret");
+        }
+
+        let client = QbClient::new(memory_pool().await, test_config());
+
+        let torrents = client
+            .torrents()
+            .await
+            .expect("an invalidated session must be re-established transparently");
+        assert_eq!(torrents.len(), 1);
+        assert_eq!(
+            *logins.lock().unwrap(),
+            2,
+            "the 403 must trigger exactly one re-login and one retry"
+        );
+    }
+
+    /// Changing `qb_url` in settings must not carry the old server's cookie
+    /// to the new server.
+    #[tokio::test]
+    async fn changing_the_qb_url_re_logins_against_the_new_server() {
+        let _guard = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let cookie_a = Arc::new(std::sync::Mutex::new(None));
+        let logins_a = Arc::new(std::sync::Mutex::new(0));
+        let addr_a = MockQb::spawn(MockKind::Legacy, cookie_a, logins_a.clone()).await;
+        let cookie_b = Arc::new(std::sync::Mutex::new(None));
+        let logins_b = Arc::new(std::sync::Mutex::new(0));
+        let addr_b = MockQb::spawn(MockKind::Legacy, cookie_b, logins_b.clone()).await;
+
+        unsafe {
+            std::env::set_var("QBITTORRENT_URL", format!("http://{addr_a}"));
+            std::env::set_var("QBITTORRENT_USERNAME", "admin");
+            std::env::set_var("QBITTORRENT_PASSWORD", "secret");
+        }
+
+        let client = QbClient::new(memory_pool().await, test_config());
+        client.torrents().await.expect("first server must work");
+        assert_eq!(*logins_a.lock().unwrap(), 1);
+        assert_eq!(*logins_b.lock().unwrap(), 0);
+
+        // The admin repoints Zef at another qBittorrent instance.
+        unsafe {
+            std::env::set_var("QBITTORRENT_URL", format!("http://{addr_b}"));
+        }
+        client.torrents().await.expect("second server must work");
+        assert_eq!(
+            *logins_b.lock().unwrap(),
+            1,
+            "the cookie from server A must never be sent to server B"
+        );
+    }
+
+    async fn memory_pool() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(2)
             .connect("sqlite::memory:")
             .await
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
 
-        let config = Arc::new(Config {
+    fn test_config() -> Arc<Config> {
+        Arc::new(Config {
             addr: "127.0.0.1:0".into(),
             data_dir: PathBuf::from("/tmp/zef-test-data"),
             database_path: PathBuf::from("/tmp/zef-test-data/db/zef.sqlite3"),
@@ -631,33 +821,7 @@ mod tests {
             rgb_controller_url: None,
             rgb_controller_token: None,
             transcoder: crate::config::TranscoderConfig::disabled(),
-        });
-
-        let client = QbClient::new(pool, config);
-
-        // Requirement 5: the full path — login, cookie forwarding, and the
-        // actual torrent-list synchronization — must succeed.
-        let torrents = client.torrents().await.expect("torrent sync should succeed");
-        assert_eq!(torrents.len(), 1, "expected one torrent from mock");
-        assert_eq!(torrents[0].name, "Big Buck Bunny");
-
-        // Requirement 4: the session cookie must be sent on the torrents request.
-        let sent = seen_cookie.lock().unwrap().clone();
-        let sent = sent.expect("session cookie was not forwarded to torrents request");
-        match kind {
-            MockKind::Legacy => assert!(sent.contains("SID="), "expected legacy cookie in request, got {sent:?}"),
-            MockKind::Modern => assert!(sent.contains("QBT_SID_"), "expected modern cookie in request, got {sent:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn modern_qb_auth_and_torrent_sync() {
-        run_integration(MockKind::Modern).await;
-    }
-
-    #[tokio::test]
-    async fn legacy_qb_auth_and_torrent_sync() {
-        run_integration(MockKind::Legacy).await;
+        })
     }
 }
 
