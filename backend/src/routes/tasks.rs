@@ -62,15 +62,13 @@ async fn events(State(state): State<Arc<AppState>>) -> Sse<impl futures::Stream<
     let rx = state.task_events.subscribe();
     let initial = Event::default().event("ready").data("{}");
     let updates = stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(id) => return Some((Ok(Event::default().event("task").id(id.to_string()).data(id.to_string())), rx)),
-                // A bounded sender may drop events for a disconnected/slow
-                // client. `resync` tells it to fetch the complete snapshot.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =>
-                    return Some((Ok(Event::default().event("resync").data("{}")), rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
+        match rx.recv().await {
+            Ok(id) => Some((Ok(Event::default().event("task").id(id.to_string()).data(id.to_string())), rx)),
+            // A bounded sender may drop events for a disconnected/slow
+            // client. `resync` tells it to fetch the complete snapshot.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =>
+                Some((Ok(Event::default().event("resync").data("{}")), rx)),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     });
     Sse::new(stream::once(async { Ok(initial) }).chain(updates))

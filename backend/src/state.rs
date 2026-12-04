@@ -1,8 +1,8 @@
 //! Shared application state injected into all handlers.
 
 use crate::config::Config;
-use crate::services::torrent::QbClient;
 use crate::services::import_jobs::TaskEvents;
+use crate::services::torrent::QbClient;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 
@@ -14,4 +14,6 @@ pub struct AppState {
     pub qb: QbClient,
     pub task_events: TaskEvents,
     pub task_processes: crate::services::import_jobs::TaskProcesses,
+    /// Client for the separate on-the-fly transcoder service.
+    pub transcoder: crate::services::transcoder::Transcoder,
 }

@@ -4,8 +4,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::watch::{SaveProgressRequest, WatchProgress, WatchProgressView};
 use crate::services::media;
 use crate::state::AppState;
-use axum::extract::{Path, State};
 use axum::Json;
+use axum::extract::{Path, State};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -13,7 +13,10 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/continue", axum::routing::get(continue_watching))
         .route("/progress", axum::routing::post(save_progress))
-        .route("/progress/{media_type}/{media_id}", axum::routing::get(get_progress))
+        .route(
+            "/progress/{media_type}/{media_id}",
+            axum::routing::get(get_progress),
+        )
         .route("/{episode_id}/next", axum::routing::get(next_episode))
 }
 
@@ -53,7 +56,9 @@ async fn continue_watching(
                 }
             }
             "episode" => {
-                if let Some((e, season, series)) = media::get_episode_season_series(&state.pool, &mid).await? {
+                if let Some((e, season, series)) =
+                    media::get_episode_season_series(&state.pool, &mid).await?
+                {
                     (
                         format!("{} — S{:02}E{:02}", series.title, season.number, e.number),
                         Some(series.title.clone()),
@@ -92,9 +97,10 @@ async fn save_progress(
         return Err(ApiError::bad_request("Invalid position"));
     }
 
-    let completed = req.duration_seconds.map(|d| {
-        d > 0.0 && req.position_seconds >= d * 0.93
-    }).unwrap_or(false) as i64;
+    let completed = req
+        .duration_seconds
+        .map(|d| d > 0.0 && req.position_seconds >= d * 0.93)
+        .unwrap_or(false) as i64;
 
     let now = crate::utils::now_rfc3339();
 
@@ -169,7 +175,9 @@ async fn next_episode(
     .await?;
 
     if let Some(ep) = next_in_same {
-        return Ok(Json(Some(crate::models::series::EpisodeView::from_episode(&ep))));
+        return Ok(Json(Some(
+            crate::models::series::EpisodeView::from_episode(&ep, media::POSTER_BASE),
+        )));
     }
 
     // Next season first episode.
@@ -182,5 +190,7 @@ async fn next_episode(
     .fetch_optional(&state.pool)
     .await?;
 
-    Ok(Json(next_season_first.as_ref().map(crate::models::series::EpisodeView::from_episode)))
+    Ok(Json(next_season_first.as_ref().map(|ep| {
+        crate::models::series::EpisodeView::from_episode(ep, media::POSTER_BASE)
+    })))
 }

@@ -1,12 +1,29 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { motion, AnimatePresence } from 'motion/react'
-import { FiClock, FiEdit, FiPlay, FiSettings, FiTrash2 } from 'react-icons/fi'
+import {
+  FiCheck,
+  FiClock,
+  FiEdit,
+  FiFilm,
+  FiPlay,
+  FiRefreshCw,
+  FiSettings,
+  FiTrash2,
+} from 'react-icons/fi'
 import { useApi } from '../hooks/useApi'
 import { api } from '../services/api'
 import { useAuth } from '../features/auth/AuthContext'
 import type { EpisodeL, SeriesDetail, WatchProgress } from '../types'
-import { Button, Chip, ConfirmDialog, EmptyState, Poster, ProgressBar, Skeleton } from '../components/ui'
+import {
+  Button,
+  Chip,
+  ConfirmDialog,
+  EmptyState,
+  Poster,
+  ProgressBar,
+  Skeleton,
+} from '../components/ui'
 import EditMediaModal from '../components/content/EditMediaModal'
 import ConvertModal from '../components/media/ConvertModal'
 import { resumeThreshold } from '../services/format'
@@ -15,6 +32,12 @@ function fmtDuration(sec: number | null | undefined) {
   if (!sec) return ''
   const m = Math.max(1, Math.round(sec / 60))
   return `${m} мин`
+}
+
+interface PosterBulkResult {
+  regenerated: number
+  skipped: number
+  failed: string[]
 }
 
 export default function SeriesDetailPage() {
@@ -29,11 +52,16 @@ export default function SeriesDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [progressMap, setProgressMap] = useState<Record<string, WatchProgress | null>>({})
+  const [regenId, setRegenId] = useState<string | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [posterMessage, setPosterMessage] = useState('')
 
   const s = series.data
   const seasons = useMemo(() => s?.seasons ?? [], [s])
-  const activeSeason = seasons[Math.min(seasonIdx, Math.max(seasons.length - 1, 0))] || seasons[0]
+  const activeSeason =
+    seasons[Math.min(seasonIdx, Math.max(seasons.length - 1, 0))] || seasons[0]
   const episodes = activeSeason?.episodes || []
+  const isAdmin = user?.role === 'admin'
 
   // Fetch per-episode progress for the active season.
   useEffect(() => {
@@ -79,9 +107,52 @@ export default function SeriesDetailPage() {
     return best?.ep ?? null
   }, [seasons, progressMap])
 
+  const regenerateOne = async (episode: EpisodeL) => {
+    if (!s || regenId) return
+    setRegenId(episode.id)
+    setPosterMessage('')
+    try {
+      await api.post(`/serials/${s.id}/episodes/${episode.id}/poster`)
+      setPosterMessage(
+        `Постер серии ${activeSeason?.number ?? 1}×${episode.number} обновлён`,
+      )
+      await series.reload()
+    } catch (e) {
+      setPosterMessage(
+        `Не удалось обновить постер: ${e instanceof Error ? e.message : 'ошибка'}`,
+      )
+    } finally {
+      setRegenId(null)
+    }
+  }
+
+  const regenerateMissing = async () => {
+    if (!s || bulkBusy) return
+    setBulkBusy(true)
+    setPosterMessage('')
+    try {
+      const res = await api.post<PosterBulkResult>(`/serials/${s.id}/posters`, {
+        force: false,
+      })
+      const failed = res.failed.length ? `, ошибок: ${res.failed.length}` : ''
+      setPosterMessage(
+        res.regenerated
+          ? `Создано постеров: ${res.regenerated}${failed}`
+          : `Все серии уже имеют постер${failed}`,
+      )
+      await series.reload()
+    } catch (e) {
+      setPosterMessage(
+        `Не удалось создать постеры: ${e instanceof Error ? e.message : 'ошибка'}`,
+      )
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
   if (series.loading) {
     return (
-      <div className="max-w-6xl mx-auto px-4 py-8">
+      <div className="max-w-7xl mx-auto px-4 py-8">
         <Skeleton className="aspect-[21/9] w-full rounded-3xl" />
         <div className="mt-8 flex gap-8">
           <Skeleton className="w-48 aspect-[2/3] rounded-2xl" />
@@ -124,7 +195,6 @@ export default function SeriesDetailPage() {
           {s.backdrop_url ? (
             <img src={s.backdrop_url} alt="" className="w-full h-full object-cover object-top" />
           ) : s.poster_url ? (
-            // No separate backdrop: fall back to the stretched poster.
             <img src={s.poster_url} alt="" className="w-full h-full object-cover object-top" />
           ) : (
             <div className="w-full h-full bg-gradient-to-br from-ink-700 via-ink-850 to-burgundy-900/70" />
@@ -172,7 +242,7 @@ export default function SeriesDetailPage() {
                 </Button>
               </div>
 
-              {user?.role === 'admin' && (
+              {isAdmin && (
                 <div className="flex items-center gap-2 mt-6">
                   <Button variant="ghost" onClick={() => setEditOpen(true)}>
                     <FiEdit size={16} /> Редактировать
@@ -190,69 +260,173 @@ export default function SeriesDetailPage() {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         {/* Season tabs */}
         {seasons.length > 1 && (
-          <div className="flex gap-2 mt-8 flex-wrap">
+          <div className="flex gap-2 mt-8 overflow-x-auto no-scrollbar pb-1">
             {seasons.map((season, i) => (
               <button
                 key={season.id}
                 onClick={() => setSeasonIdx(i)}
                 className={[
-                  'px-4 py-2 rounded-lg text-sm font-medium transition-all border',
+                  'px-4 py-2 rounded-xl text-sm font-semibold whitespace-nowrap transition-all border',
                   i === seasonIdx
-                    ? 'glass-strong text-white border-accent-500/40'
-                    : 'text-ink-300 border-white/5 hover:bg-white/5',
+                    ? 'glass-strong text-white border-accent-500/45 shadow-glow'
+                    : 'glass-faint text-ink-300 border-white/[.06] hover:bg-white/[.05]',
                 ].join(' ')}
               >
                 Сезон {season.number}
+                <span className="ml-2 text-[11px] text-ink-400 font-normal">
+                  {season.episodes.length}
+                </span>
               </button>
             ))}
           </div>
         )}
 
-        {/* Episodes */}
-        <div className="mt-6">
+        {/* Episode cards */}
+        <div className="mt-7">
+          <div className="flex items-end justify-between gap-3 flex-wrap">
+            <div>
+              <h2 className="text-lg font-bold text-white tracking-tight">
+                {activeSeason ? `Сезон ${activeSeason.number}` : 'Серии'}
+              </h2>
+              <p className="text-xs text-ink-400 mt-1">
+                {episodes.length} {episodes.length === 1 ? 'серия' : 'серий'} · постеры созданы из видео
+              </p>
+            </div>
+            {isAdmin && episodes.length > 0 && (
+              <button
+                onClick={regenerateMissing}
+                disabled={bulkBusy}
+                className="btn btn-ghost h-9 px-3 text-[13px] disabled:opacity-60"
+                title="Создать отсутствующие постеры серий"
+              >
+                <FiRefreshCw size={15} className={bulkBusy ? 'animate-spin' : ''} />
+                {bulkBusy ? 'Генерация…' : 'Постеры серий'}
+              </button>
+            )}
+          </div>
+          {posterMessage && (
+            <div className="mt-3 text-xs text-ink-300 glass-faint rounded-lg px-3 py-2">
+              {posterMessage}
+            </div>
+          )}
+
           <AnimatePresence mode="wait">
             <motion.div
               key={activeSeason?.id || 'none'}
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
-              className="flex flex-col gap-2.5"
+              className="mt-4 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4"
             >
               {episodes.length ? (
-                episodes.map((ep) => {
+                episodes.map((ep, index) => {
+                  const p = progressMap[ep.id]
                   const pct = percentFor(ep)
+                  const watched = !!p?.completed
+                  const started = pct > 0
+                  const busy = regenId === ep.id
                   return (
-                    <motion.button
+                    <motion.article
                       key={ep.id}
-                      whileTap={{ scale: 0.99 }}
-                      onClick={() => navigate(`/watch/episode/${ep.id}`)}
-                      className="glass rounded-xl px-4 py-3.5 flex items-center gap-4 text-left glass-hover"
+                      initial={{ opacity: 0, y: 10 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ delay: Math.min(index * 0.035, 0.35) }}
+                      className="group relative glass rounded-2xl overflow-hidden transition-all duration-300 border border-white/[.06] hover:border-accent-500/45 hover:shadow-card hover:-translate-y-1"
                     >
-                      <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-ink-600 to-ink-800 grid place-items-center text-accent-400 shrink-0">
-                        <FiPlay size={16} />
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="font-medium text-white truncate">
-                          Эпизод {ep.number}
-                          {ep.title ? <span className="text-ink-300 font-normal"> · {ep.title}</span> : null}
-                        </div>
-                        {pct > 0 && (
-                          <div className="mt-1.5 max-w-xs">
-                            <ProgressBar value={pct} />
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/watch/episode/${ep.id}`)}
+                        className="block w-full text-left focus-visible:outline-none"
+                        aria-label={`Смотреть серию ${ep.number}${ep.title ? ` — ${ep.title}` : ''}`}
+                      >
+                        <div className="relative aspect-video overflow-hidden bg-ink-900">
+                          {ep.poster_url ? (
+                            <img
+                              src={ep.poster_url}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                              className="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.045]"
+                            />
+                          ) : (
+                            <div className="h-full w-full grid place-items-center bg-gradient-to-br from-ink-700 via-ink-800 to-burgundy-900">
+                              <FiFilm size={34} className="text-accent-400/55" />
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-transparent" />
+
+                          {/* Episode badge */}
+                          <div className="absolute top-2.5 left-2.5 rounded-md bg-black/55 backdrop-blur-sm px-2 py-0.5 text-[11px] font-bold tracking-wide text-white border border-white/10">
+                            S{String(activeSeason?.number ?? 1).padStart(2, '0')} · E
+                            {String(ep.number).padStart(2, '0')}
                           </div>
-                        )}
-                      </div>
-                      {ep.duration_seconds ? (
-                        <span className="flex items-center gap-1.5 text-xs text-ink-400 shrink-0">
-                          <FiClock size={13} />
-                          {fmtDuration(ep.duration_seconds)}
-                        </span>
-                      ) : null}
-                    </motion.button>
+
+                          {/* Play indicator */}
+                          <span className="absolute inset-0 grid place-items-center">
+                            <span className="grid h-12 w-12 place-items-center rounded-full glass-elevated text-accent-300 shadow-glow opacity-0 scale-90 transition-all duration-300 group-hover:opacity-100 group-hover:scale-100">
+                              <FiPlay size={19} className="ml-0.5" />
+                            </span>
+                          </span>
+                          <span className="absolute bottom-2.5 left-2.5 grid h-7 w-7 place-items-center rounded-full bg-black/55 text-white/90 backdrop-blur-sm transition-opacity duration-300 group-hover:opacity-0">
+                            <FiPlay size={13} className="ml-0.5" />
+                          </span>
+
+                          {watched && (
+                            <span className="absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 backdrop-blur-sm">
+                              <FiCheck size={11} /> Просмотрено
+                            </span>
+                          )}
+
+                          {pct > 0 && (
+                            <div className="absolute inset-x-0 bottom-0 px-3 pb-2">
+                              <ProgressBar value={pct} trackClassName="bg-white/25 h-1" />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="p-3.5">
+                          <div className="flex items-start justify-between gap-3">
+                            <h3 className="min-w-0 font-semibold text-[14px] leading-snug text-white truncate">
+                              {ep.title || `Серия ${ep.number}`}
+                            </h3>
+                            {ep.duration_seconds ? (
+                              <span className="flex shrink-0 items-center gap-1 text-[11px] text-ink-400 tabular-nums">
+                                <FiClock size={12} />
+                                {fmtDuration(ep.duration_seconds)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-1.5 flex items-center gap-2 text-[11px] text-ink-400">
+                            <span className="truncate">
+                              {watched
+                                ? 'Просмотрено'
+                                : started
+                                  ? `Продолжить · ${Math.round(pct)}%`
+                                  : 'Не начато'}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => void regenerateOne(ep)}
+                          disabled={busy || bulkBusy}
+                          title="Сгенерировать постер заново"
+                          aria-label={`Обновить постер серии ${ep.number}`}
+                          className="absolute top-2.5 right-2.5 z-10 grid h-8 w-8 place-items-center rounded-lg bg-black/50 text-white/80 backdrop-blur-sm border border-white/10 opacity-100 sm:opacity-0 transition-all duration-200 hover:bg-accent-500/80 hover:text-white focus-visible:opacity-100 sm:group-hover:opacity-100 disabled:opacity-60"
+                        >
+                          <FiRefreshCw size={14} className={busy ? 'animate-spin' : ''} />
+                        </button>
+                      )}
+                    </motion.article>
                   )
                 })
               ) : (
-                <EmptyState title="В этом сезоне нет эпизодов" />
+                <div className="sm:col-span-2 xl:col-span-3">
+                  <EmptyState title="В этом сезоне нет эпизодов" />
+                </div>
               )}
             </motion.div>
           </AnimatePresence>

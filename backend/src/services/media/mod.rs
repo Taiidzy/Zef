@@ -79,7 +79,10 @@ pub async fn get_series_detail(pool: &SqlitePool, id: &str) -> ApiResult<Option<
         season_views.push(SeasonView {
             id: season.id.clone(),
             number: season.number,
-            episodes: episodes.iter().map(EpisodeView::from_episode).collect(),
+            episodes: episodes
+                .iter()
+                .map(|e| EpisodeView::from_episode(e, POSTER_BASE))
+                .collect(),
         });
     }
 

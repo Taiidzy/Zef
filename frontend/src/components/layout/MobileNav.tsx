@@ -15,7 +15,7 @@ const ITEMS = [
   { to: '/', label: 'Главная', icon: FiHome, end: true },
   { to: '/films', label: 'Фильмы', icon: FiFilm },
   { to: '/serials', label: 'Сериалы', icon: FiTv },
-  { to: '/continue', label: 'Продолжить просмотр', icon: FiClock },
+  { to: '/continue', label: 'Далее', icon: FiClock },
   { to: '/downloads', label: 'Загрузки', icon: FiDownload },
   { to: '/tasks', label: 'Задачи', icon: FiList },
   { to: '/settings', label: 'Настройки', icon: FiSettings },
@@ -32,7 +32,8 @@ export default function MobileNav() {
             key={item.to}
             to={item.to}
             end={item.end}
-            className="flex-1 shrink-0 min-w-[68px]"
+            className="flex-1 shrink-0 min-w-[52px]"
+            aria-label={item.label === 'Далее' ? 'Продолжить просмотр' : item.label}
           >
             {({ isActive }) => (
               <div className="flex flex-col items-center gap-1 py-2.5 px-1">
@@ -44,6 +45,7 @@ export default function MobileNav() {
                   className={`text-[10px] font-medium leading-none whitespace-nowrap transition-colors ${
                     isActive ? 'text-white' : 'text-ink-400'
                   }`}
+                  title={item.label}
                 >
                   {item.label}
                 </span>

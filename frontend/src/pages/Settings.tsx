@@ -13,7 +13,12 @@ import {
 import { useAuth } from '../features/auth/AuthContext'
 import { api } from '../services/api'
 import { useApi } from '../hooks/useApi'
-import type { PublicUser, Settings as SettingsType, SystemStatus } from '../types'
+import type {
+  PublicUser,
+  Settings as SettingsType,
+  SystemStatus,
+  TranscoderStatus,
+} from '../types'
 import { Avatar, Button, EmptyState, Spinner, Toggle } from '../components/ui'
 
 const TABS = [
@@ -496,7 +501,10 @@ function MediaTab() {
 
         <div className="rounded-xl bg-white/[0.03] px-4 py-3.5">
           <Toggle checked={enabled} onChange={setEnabled} label="Транскодирование" />
-          <p className="text-xs text-ink-400 mt-2">Выключите для слабого сервера: останется Direct Play совместимых файлов.</p>
+          <p className="text-xs text-ink-400 mt-2">
+            Отключает и живое транскодирование, и подготовленные HLS-пакеты. Глобальный
+            выключатель сервиса задаётся переменной <code className="text-ink-300">transcode</code> в .env.
+          </p>
         </div>
 
         <div className="grid grid-cols-2 gap-4">
@@ -535,12 +543,18 @@ function MediaTab() {
             <option value="direct_play">Предпочитать Direct Play</option>
             <option value="transcode">Предпочитать транскодирование</option>
           </select>
+          <p className="text-xs text-ink-400 mt-1.5">
+            «Авто» использует отдельный сервис транскодирования, когда он включён и
+            доступен; иначе — подготовленный HLS или Direct Play.
+          </p>
         </div>
 
         {msg && <div className="text-sm text-ink-300">{msg}</div>}
         <Button type="submit" variant="primary" className="w-fit">Сохранить</Button>
       </form>
     </Card>
+
+    <TranscoderCard />
 
     <Card title="Очистка хранилища">
       <p className="text-sm text-ink-400 mb-4">
@@ -561,6 +575,140 @@ function MediaTab() {
       {cleanMsg && <div className="text-sm text-ink-300 mt-3">{cleanMsg}</div>}
       </Card>
     </>
+  )
+}
+
+function TranscoderCard() {
+  const { data, reload } = useApi<TranscoderStatus>(() => api.get('/transcoder/status'), [])
+  const [busy, setBusy] = useState<string | null>(null)
+  const [msg, setMsg] = useState('')
+
+  useEffect(() => {
+    const timer = setInterval(reload, 5000)
+    return () => clearInterval(timer)
+  }, [reload])
+
+  const stop = async (jobId: string) => {
+    setBusy(jobId)
+    setMsg('')
+    try {
+      await api.post(`/transcoder/sessions/${encodeURIComponent(jobId)}/stop`)
+      setMsg('Транскодирование остановлено.')
+      reload()
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'Ошибка')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const stopAll = async () => {
+    setBusy('*')
+    setMsg('')
+    try {
+      await api.post('/transcoder/sessions/stop')
+      setMsg('Все сессии остановлены.')
+      reload()
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'Ошибка')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const modeLabel: Record<string, string> = {
+    disabled: 'выключено в .env (transcode=false)',
+    local: 'локальный сервис',
+    remote: 'удалённый сервис',
+    misconfigured: 'настроено неверно',
+  }
+
+  return (
+    <Card title="Сервис транскодирования">
+      {!data ? (
+        <div className="text-sm text-ink-400">Загрузка…</div>
+      ) : (
+        <>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <Info label="Режим" value={modeLabel[data.mode] || data.mode} />
+            <Info
+              label="Доступность"
+              value={
+                data.mode === 'disabled'
+                  ? '—'
+                  : data.healthy
+                    ? `доступен · ${data.active_jobs}/${data.max_jobs} сессий`
+                    : `недоступен${data.health_detail ? ` · ${data.health_detail}` : ''}`
+              }
+              tone={data.mode !== 'disabled' && data.healthy ? 'ok' : data.mode === 'disabled' ? undefined : 'bad'}
+            />
+            <Info label="Адрес сервиса" value={data.base_url || '—'} />
+            <Info label="Источник для сервиса" value={data.source_base_url} />
+          </div>
+
+          <div className="mt-5">
+            <div className="flex items-center justify-between mb-2">
+              <div className="field-label mb-0">Активные сессии</div>
+              {data.sessions.length > 0 && (
+                <Button variant="ghost" loading={busy === '*'} onClick={stopAll}>
+                  Остановить все
+                </Button>
+              )}
+            </div>
+            {data.sessions.length === 0 ? (
+              <div className="text-sm text-ink-400 bg-white/[0.03] rounded-xl px-4 py-3">
+                Сейчас ничего не транскодируется.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {data.sessions.map((session) => (
+                  <div
+                    key={session.job_id}
+                    className="flex items-center gap-3 bg-white/[0.03] rounded-xl px-4 py-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm text-white truncate">{session.media_key}</div>
+                      <div className="text-xs text-ink-400 mt-0.5">
+                        {session.resolution} · аудио {session.audio_tracks} · субтитры{' '}
+                        {session.subtitle_tracks} · простой {session.idle_seconds}с
+                      </div>
+                    </div>
+                    <Button
+                      variant="danger"
+                      loading={busy === session.job_id}
+                      onClick={() => stop(session.job_id)}
+                    >
+                      Остановить
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {msg && <div className="text-sm text-ink-300 mt-4">{msg}</div>}
+          <p className="text-xs text-ink-500 mt-4">
+            Сессии завершаются автоматически после 90 секунд без запросов плеера. Кнопки
+            используются, когда нужно освободить CPU немедленно.
+          </p>
+        </>
+      )}
+    </Card>
+  )
+}
+
+function Info({ label, value, tone }: { label: string; value: string; tone?: 'ok' | 'bad' }) {
+  return (
+    <div className="bg-white/[0.03] rounded-xl px-4 py-3">
+      <div className="field-label">{label}</div>
+      <div
+        className={`text-sm mt-0.5 break-all ${
+          tone === 'ok' ? 'text-emerald-300' : tone === 'bad' ? 'text-accent-400' : 'text-white'
+        }`}
+      >
+        {value}
+      </div>
+    </div>
   )
 }
 

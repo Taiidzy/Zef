@@ -29,6 +29,9 @@ pub struct Episode {
     pub file_path: String,
     pub original_name: Option<String>,
     pub container_format: Option<String>,
+    /// Relative filename below `data/posters`, generated from the episode
+    /// video at import time. `None` renders the UI placeholder.
+    pub poster_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,16 +41,19 @@ pub struct EpisodeView {
     pub title: Option<String>,
     pub duration_seconds: Option<i64>,
     pub container_format: Option<String>,
+    /// Poster for this exact episode (never the series poster).
+    pub poster_url: Option<String>,
 }
 
 impl EpisodeView {
-    pub fn from_episode(e: &Episode) -> Self {
+    pub fn from_episode(e: &Episode, poster_base: &str) -> Self {
         Self {
             id: e.id.clone(),
             number: e.number,
             title: e.title.clone(),
             duration_seconds: e.duration_seconds,
             container_format: e.container_format.clone(),
+            poster_url: e.poster_path.as_ref().map(|p| format!("{poster_base}{p}")),
         }
     }
 }

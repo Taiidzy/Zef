@@ -187,6 +187,32 @@ async fn delete_one(
         let p = state.data_dir.join(backdrop);
         let _ = std::fs::remove_file(p);
     }
+    // Remove the generated HLS package and its variant jobs too: they are not
+    // FK-bound and would otherwise stay on disk after the film is deleted.
+    let hls_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT hls_path FROM prepared_media WHERE media_type = 'film' AND media_id = ?1",
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await?;
+    for hls in &hls_paths {
+        let path = state.data_dir.join(hls);
+        if path.starts_with(&state.data_dir) {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        }
+    }
+    sqlx::query("DELETE FROM prepared_media WHERE media_type = 'film' AND media_id = ?1")
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
+    sqlx::query("DELETE FROM prepared_variants WHERE media_type = 'film' AND media_id = ?1")
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
+    sqlx::query("DELETE FROM variant_jobs WHERE media_type = 'film' AND media_id = ?1")
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
     media::delete_film(&state.pool, &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

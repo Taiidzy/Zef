@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { motion, AnimatePresence } from 'motion/react'
 import {
@@ -122,6 +122,12 @@ export default function Watch() {
   const navigate = useNavigate()
 
   const containerRef = useRef<HTMLDivElement>(null)
+  // The player box is sized by JS to the media's real aspect ratio, so a
+  // 2.39:1 film, a 4:3 transfer and a portrait clip all fill the available
+  // stage instead of sitting inside an oversized 16:9 black box.
+  const stageRef = useRef<HTMLDivElement>(null)
+  const [stage, setStage] = useState({ width: 0, height: 0 })
+  const [mediaAspect, setMediaAspect] = useState(16 / 9)
   // Kept as state (not just a ref) so effects that need the element re-run
   // once it exists — it is rendered only after playback info has loaded.
   const [playerEl, setPlayerEl] = useState<PlayerEl | null>(null)
@@ -136,7 +142,7 @@ export default function Watch() {
   // Source currently attached to <media-provider>.
   const [src, setSrc] = useState('')
   const [srcType, setSrcType] = useState('')
-  const srcRole = useRef<'primary' | 'fallback'>('primary')
+  const fallbackStage = useRef<0 | 1 | 2>(0)
 
   const [playerError, setPlayerError] = useState('')
   const [showDiag, setShowDiag] = useState(false)
@@ -178,10 +184,30 @@ export default function Watch() {
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const showSettingsRef = useRef(false)
   const progressWarned = useRef(false)
-  const fallbackTried = useRef(false)
 
   infoRef.current = info
   showSettingsRef.current = showSettings
+
+  // Stage measurement (available area between the header and the viewport).
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const measure = () =>
+      setStage({
+        width: el.clientWidth,
+        height: el.clientHeight,
+      })
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loading, error, info])
+
+  // Reset the aspect while switching media; the player reports the real size
+  // as soon as metadata (or the first HLS segment) arrives.
+  useEffect(() => {
+    setMediaAspect(16 / 9)
+  }, [type, id])
 
   // Re-render when the shared diagnostics buffer changes.
   const [, setDiagTick] = useState(0)
@@ -209,11 +235,17 @@ export default function Watch() {
         if (!alive) return
         infoRef.current = p
         setInfo(p)
+        // Progressive MP4 can report `duration-change` before the listener
+        // effect is attached; seed the UI from the server-side probe.
+        if (p.duration && p.duration > 0) setDuration(p.duration)
         diag(
           'info',
           'playback info received',
-          `mode=${p.playback_mode} transcoding=${p.transcoding_enabled} hls=${p.hls_ready} direct=${p.direct_play} stream=${p.stream_type ?? 'none'}`,
+          `engine=${p.playback_engine} mode=${p.playback_mode} transcode=${p.transcode_mode}/${p.transcode_available} hls=${p.hls_ready} direct=${p.direct_play} stream=${p.stream_type ?? 'none'}`,
         )
+        if (p.transcode_error) {
+          diag('warn', 'live transcoding unavailable', p.transcode_error)
+        }
       } catch (e) {
         if (!alive) return
         const msg = describeError(e)
@@ -281,11 +313,14 @@ export default function Watch() {
       setSrcType('')
       return
     }
-    srcRole.current = 'primary'
-    fallbackTried.current = false
+    fallbackStage.current = 0
     setSrc(p.stream_url ?? '')
     setSrcType(p.stream_mime ?? 'video/mp4')
-    diag('info', 'attaching source', `${p.stream_type ?? 'none'} ${p.stream_url ?? ''}`)
+    diag(
+      'info',
+      'attaching source',
+      `${p.playback_engine} ${p.stream_type ?? 'none'} ${p.stream_url ?? ''}`,
+    )
   }, [info, attempt])
 
   /* ---------------------------------------------------------------- */
@@ -518,6 +553,12 @@ export default function Watch() {
         setReady(true)
         diag('info', 'media ready')
       }
+      const video = el.querySelector('video') as HTMLVideoElement | null
+      if (video?.videoWidth && video.videoHeight) {
+        setMediaAspect(video.videoWidth / video.videoHeight)
+      }
+      if ((el.duration || 0) > 0) setDuration(el.duration)
+      else if (infoRef.current?.duration) setDuration(infoRef.current.duration)
       readTracks(el)
     }
 
@@ -525,6 +566,9 @@ export default function Watch() {
     const onTime = () => {
       const t = el.currentTime || 0
       setCurrentTime(t)
+      // Direct Play (MP4) sometimes has its duration available only after
+      // the first time update; keep the seek bar honest.
+      if ((el.duration || 0) > 0) setDuration(el.duration)
       if (t - lastSaved > 9) {
         saveProgress(t, el.duration || 0)
         lastSaved = t
@@ -552,20 +596,34 @@ export default function Watch() {
       const message = detail?.message || 'Неизвестная ошибка плеера'
       diag('error', `player error (code ${detail?.code ?? '?'})`, message)
 
-      // The prepared HLS package can be the thing that broke. When the
-      // original file is browser-decodable, fall back to progressive
-      // delivery instead of giving up on the video entirely.
+      // Degrade in a defined order instead of giving up on the video:
+      //   live transcode -> prepared HLS package -> progressive original.
+      // A dead remote transcoder therefore looks like a slightly longer
+      // startup, never like a broken film.
       const p = infoRef.current
-      if (
-        srcRole.current === 'primary' &&
-        !fallbackTried.current &&
-        p?.direct_play &&
-        p.direct_url &&
-        p.stream_type === 'hls'
-      ) {
-        fallbackTried.current = true
-        srcRole.current = 'fallback'
-        diag('warn', 'hls failed, falling back to progressive file', p.direct_url)
+      if (fallbackStage.current === 0) {
+        if (p?.playback_engine === 'transcode' && p.master_url) {
+          fallbackStage.current = 1
+          diag('warn', 'live transcode failed, falling back to prepared HLS', p.master_url)
+          setReady(false)
+          readyRef.current = false
+          setSrc(p.master_url)
+          setSrcType('application/vnd.apple.mpegurl')
+          return
+        }
+        if (p?.playback_engine !== 'direct' && p?.direct_play && p.direct_url) {
+          fallbackStage.current = 2
+          diag('warn', 'hls failed, falling back to progressive file', p.direct_url)
+          setReady(false)
+          readyRef.current = false
+          setSrc(p.direct_url)
+          setSrcType(p.direct_content_type || 'video/mp4')
+          return
+        }
+      }
+      if (fallbackStage.current === 1 && p?.direct_play && p.direct_url) {
+        fallbackStage.current = 2
+        diag('warn', 'prepared HLS failed, falling back to progressive file', p.direct_url)
         setReady(false)
         readyRef.current = false
         setSrc(p.direct_url)
@@ -917,6 +975,21 @@ export default function Watch() {
     setAttempt((a) => a + 1)
   }
 
+  // Fit the media's aspect ratio into the measured stage (never above its
+  // width), leaving bars only when the viewport itself is the constraint.
+  const fitted = useMemo(() => {
+    if (full || !stage.width || !stage.height) return undefined
+    const aspect = mediaAspect > 0.1 ? mediaAspect : 16 / 9
+    const maxWidth = Math.min(stage.width, 1600)
+    let width = maxWidth
+    let height = width / aspect
+    if (height > stage.height) {
+      height = stage.height
+      width = height * aspect
+    }
+    return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) }
+  }, [full, stage, mediaAspect])
+
   /* ---------------------------------------------------------------- */
   /*  Render states                                                    */
   /* ---------------------------------------------------------------- */
@@ -1067,16 +1140,22 @@ export default function Watch() {
       )}
 
       {/* Player */}
-      <div className="flex-1 min-h-0 flex items-center justify-center px-3 pb-4 sm:px-4 sm:pb-6">
+      <div className="flex-1 min-h-0 flex items-start sm:items-center justify-center px-3 pb-4 sm:px-4 sm:pb-6">
+        <div ref={stageRef} className="w-full h-full flex items-start sm:items-center justify-center">
         <div
           ref={containerRef}
           onMouseMove={pokeControls}
           onMouseLeave={() => setControlsVisible(false)}
           onPointerDown={pokeControls}
-          className="relative w-full max-w-6xl aspect-video landscape:aspect-auto landscape:h-full max-h-full rounded-2xl overflow-hidden bg-black shadow-card"
+          style={fitted}
+          className={`relative overflow-hidden bg-black shadow-card ${
+            full
+              ? 'w-screen h-screen max-h-none max-w-none rounded-none'
+              : 'max-h-full max-w-full rounded-2xl'
+          }`}
         >
           <media-player
-            key={`${type}:${id}:${attempt}`}
+            key={`${type}:${id}:${attempt}:${src}`}
             ref={(el) => setPlayerEl(el as PlayerEl | null)}
             src={src}
             className="w-full h-full"
@@ -1305,6 +1384,7 @@ export default function Watch() {
               </button>
             </div>
           </div>
+        </div>
         </div>
       </div>
     </div>

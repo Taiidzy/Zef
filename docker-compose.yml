@@ -14,6 +14,27 @@ services:
       TRANSCODING_ENABLED: "${TRANSCODING_ENABLED:-true}"
       MAX_TRANSCODE_SESSIONS: "${MAX_TRANSCODE_SESSIONS:-2}"
       MAX_TRANSCODE_RESOLUTION: "${MAX_TRANSCODE_RESOLUTION:-1080}"
+      # ---- Live transcoding (separate service) --------------------------
+      # Master switch. false keeps the previous import-time HLS / Direct Play
+      # behaviour; true delegates playback to the zef-transcoder service.
+      transcode: "${transcode:-false}"
+      # true when the service runs on the same machine as the backend (the
+      # normal Docker Compose setup below), false for a transcoder on another
+      # machine.
+      local_transcode: "${local_transcode:-true}"
+      # IP/host of the remote machine when local_transcode=false.
+      server_transcode: "${server_transcode:-}"
+      TRANSCODER_PORT: "${TRANSCODER_PORT:-4041}"
+      # Inside Compose the "local" service is another container. Override this
+      # when pointing the backend at a transcoder running on the Docker host.
+      TRANSCODER_LOCAL_URL: "${TRANSCODER_LOCAL_URL:-http://transcoder:4041}"
+      TRANSCODER_TOKEN: "${TRANSCODER_TOKEN:-}"
+      # Address REACHABLE BY THE TRANSCODER to pull source files. The Compose
+      # default works for the bundled container; for a remote transcoder set
+      # it to e.g. http://192.168.0.50:4040 (or the published nginx port).
+      ZEF_INTERNAL_BASE_URL: "${ZEF_INTERNAL_BASE_URL:-http://backend:4040}"
+      # Optional stable capability token; random per process when empty.
+      ZEF_INTERNAL_TOKEN: "${ZEF_INTERNAL_TOKEN:-}"
       QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"
       QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
       QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
@@ -32,7 +53,39 @@ services:
       - ${QB_DOWNLOADS_DIR:-/nonexistent}:/downloads:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Not exposed to the host; only reachable via nginx.
+    # Not exposed to the host; only reachable via nginx (and the transcoder
+    # container on the internal network).
+
+  # Standalone on-the-fly HLS transcoder. It has its own FFmpeg, its own API
+  # and its own process lifetime; the backend only talks to it over HTTP.
+  transcoder:
+    build:
+      context: .
+      dockerfile: transcoder/Dockerfile
+    image: zef-transcoder
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      TRANSCODER_ADDR: 0.0.0.0:4041
+      TRANSCODER_WORK_DIR: /var/lib/zef-transcoder
+      # Concurrent playback sessions / concurrent FFmpeg processes.
+      TRANSCODER_MAX_JOBS: "${TRANSCODER_MAX_JOBS:-4}"
+      TRANSCODER_MAX_CONCURRENT_ENCODES: "${TRANSCODER_MAX_CONCURRENT_ENCODES:-3}"
+      # Stop an encoder that has not served a segment for this long.
+      TRANSCODER_IDLE_SECONDS: "${TRANSCODER_IDLE_SECONDS:-120}"
+      TRANSCODER_SEGMENT_SECONDS: "${TRANSCODER_SEGMENT_SECONDS:-6}"
+      TRANSCODER_JOB_CACHE_MB: "${TRANSCODER_JOB_CACHE_MB:-2048}"
+      TRANSCODER_TOKEN: "${TRANSCODER_TOKEN:-}"
+      # Encoder tuning (can differ from the import-time encoder).
+      TRANSCODER_PRESET: "${TRANSCODER_PRESET:-veryfast}"
+      TRANSCODER_CRF: "${TRANSCODER_CRF:-23}"
+    volumes:
+      - transcode-cache:/var/lib/zef-transcoder
+    # Internal only. A remote transcoder needs its own deployment and must be
+    # able to reach ZEF_INTERNAL_BASE_URL (see README).
+    expose:
+      - "4041"
 
   nginx:
     build:
@@ -47,3 +100,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+volumes:
+  # HLS segments are disposable. Keeping them in a named volume avoids
+  # writing to the media library disk and leaves data/ untouched.
+  transcode-cache:

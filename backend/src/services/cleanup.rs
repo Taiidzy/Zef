@@ -278,6 +278,9 @@ mod tests {
             qb,
             task_events: crate::services::import_jobs::TaskEvents::new(),
             task_processes: crate::services::import_jobs::TaskProcesses::default(),
+            transcoder: crate::services::transcoder::Transcoder::new(
+                crate::config::TranscoderConfig::disabled(),
+            ),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");
@@ -303,6 +306,9 @@ mod tests {
             qb,
             task_events: crate::services::import_jobs::TaskEvents::new(),
             task_processes: crate::services::import_jobs::TaskProcesses::default(),
+            transcoder: crate::services::transcoder::Transcoder::new(
+                crate::config::TranscoderConfig::disabled(),
+            ),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");

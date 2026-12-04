@@ -8,3 +8,5 @@ pub mod torrent;
 pub mod variants;
 pub mod media;
 pub mod streaming;
+pub mod transcoder;
+pub mod posters;

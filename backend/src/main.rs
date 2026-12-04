@@ -52,6 +52,7 @@ async fn main() {
     let data_dir = config.data_dir.clone();
 
     let qb = services::torrent::QbClient::new(pool.clone(), Arc::new(config.clone()));
+    let transcoder = services::transcoder::Transcoder::new(config.transcoder.clone());
 
     let state = Arc::new(state::AppState {
         config,
@@ -60,11 +61,14 @@ async fn main() {
         qb,
         task_events: services::import_jobs::TaskEvents::new(),
         task_processes: services::import_jobs::TaskProcesses::default(),
+        transcoder,
     });
 
     // Background maintenance tasks.
     spawn_sync(state.clone());
     spawn_download_cleanup(state.clone());
+    services::transcoder::spawn_reaper(state.clone());
+    tokio::spawn(services::transcoder::log_startup_state(state.clone()));
 
     let app = routes::build_router(state.clone()).with_state(state.clone());
 
@@ -82,6 +86,9 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
+
+    // Do not leave FFmpeg encoders behind when the backend is stopped.
+    state.transcoder.stop_all().await;
 }
 
 fn ensure_data_dirs(data_dir: &std::path::Path) -> std::io::Result<()> {

@@ -935,9 +935,12 @@ async fn import_as_films(
         .bind(poster)
         .execute(pool)
         .await?;
+        // Store the size the player actually receives (display geometry,
+        // capped and evened), never the raw coded size of the source.
+        let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
         sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('film', ?1, ?2, ?3, ?4, ?5, ?6)")
             .bind(&uuid).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
-            .bind(probe.video_codec.clone().unwrap_or_else(|| "h264".into())).bind(probe.audio_codec.clone().unwrap_or_else(|| "aac".into())).bind(probe.width).bind(probe.height).execute(pool).await?;
+            .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
         count += 1;
         film_ids.push(uuid);
     }
@@ -1052,7 +1055,7 @@ async fn import_as_series(
                 phase: "importing".into(),
                 total: files.len(),
                 done: count + 1,
-                current: Some(label),
+                current: Some(label.clone()),
                 kind: None,
             })
             .await;
@@ -1063,9 +1066,38 @@ async fn import_as_series(
         let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
         let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
 
+        if let Some(h) = progress {
+            h.report(&ProgressUpdate {
+                phase: "posters".into(),
+                total: files.len(),
+                done: count + 1,
+                current: Some(format!("{label} — постер")),
+                kind: None,
+            })
+            .await;
+        }
+        // A poster is part of the episode record, not something the UI
+        // generates on page open. Failure must not fail the import.
+        let poster_name = format!("episode-{episode_id}");
+        let poster_path = match crate::services::posters::generate_episode_poster(
+            ffmpeg_path,
+            &dest,
+            &data_dir.join("posters"),
+            &poster_name,
+            probe.duration,
+        )
+        .await
+        {
+            Ok(name) => Some(name),
+            Err(e) => {
+                tracing::warn!("poster generation failed for {}: {e}", f.display());
+                None
+            }
+        };
+
         sqlx::query(
-            "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)",
+            "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format, poster_path)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&episode_id)
         .bind(&season_id)
@@ -1074,11 +1106,13 @@ async fn import_as_series(
         .bind(&rel_dest)
         .bind(original_name)
         .bind(container)
+        .bind(poster_path)
         .execute(pool)
         .await?;
+        let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
         sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
             .bind(&episode_id).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
-            .bind(probe.video_codec.clone().unwrap_or_else(|| "h264".into())).bind(probe.audio_codec.clone().unwrap_or_else(|| "aac".into())).bind(probe.width).bind(probe.height).execute(pool).await?;
+            .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
         count += 1;
     }
 

@@ -31,6 +31,8 @@ export interface EpisodeL {
   title: string | null
   duration_seconds: number | null
   container_format: string | null
+  /** Poster generated from this episode's own video file. */
+  poster_url: string | null
 }
 
 export interface Season {
@@ -97,6 +99,18 @@ export interface PlaybackInfo {
   stream_mime: string | null
   transcoding_enabled: boolean
   playback_mode: 'auto' | 'direct_play' | 'transcode'
+  /** How the selected stream is produced. */
+  playback_engine: 'transcode' | 'prepared_hls' | 'direct' | 'none'
+  /** `disabled` | `local` | `remote` | `misconfigured`. */
+  transcode_mode: string
+  /** The live service answered and a session exists. */
+  transcode_available: boolean
+  /** Why live transcoding was skipped (null when used or disabled). */
+  transcode_error: string | null
+  /** Live HLS master playlist (empty unless transcoding). */
+  live_url: string
+  output_width: number | null
+  output_height: number | null
   /** Display title (film title, or series title for an episode). */
   title: string | null
   /** Secondary label, e.g. "S02E05" for an episode. */
@@ -254,4 +268,29 @@ export interface VariantJob {
   season_number: number | null
   episode_number: number | null
   duration_seconds: number | null
+}
+
+/** Live transcoder service status (admin). */
+export interface TranscoderSession {
+  job_id: string
+  media_key: string
+  max_height: number
+  resolution: string
+  audio_tracks: number
+  subtitle_tracks: number
+  idle_seconds: number
+}
+
+export interface TranscoderStatus {
+  enabled: boolean
+  mode: 'disabled' | 'local' | 'remote' | 'misconfigured'
+  local: boolean
+  server: string | null
+  base_url: string | null
+  healthy: boolean
+  health_detail: string
+  active_jobs: number
+  max_jobs: number
+  sessions: TranscoderSession[]
+  source_base_url: string
 }

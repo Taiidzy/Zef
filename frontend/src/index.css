@@ -371,9 +371,50 @@ media-player {
   --media-menu-border: 1px solid var(--border);
   --media-menu-border-radius: 14px;
   --media-menu-font-size: 0.85rem;
+  display: block;
+  position: relative;
   width: 100%;
   height: 100%;
   background: #000;
+}
+
+/*
+ * The custom elements have no user-agent layout of their own. Without the
+ * Vidstack layout stylesheet `media-player` is an inline box and the <video>
+ * keeps its intrinsic size, which is exactly how footage ends up stuck in the
+ * top-left corner of a large black player. Make the player fill its rounded
+ * container and let `object-fit: contain` centre the picture on any display
+ * aspect ratio (16:9, 4:3, 2.39:1, portrait) without stretching or cropping.
+ */
+media-player,
+media-provider {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+media-provider {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+media-player video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  object-position: center;
+  background: #000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  media-player video {
+    transition: none;
+  }
 }
 
 /* ------------------------------------------------------------------ */

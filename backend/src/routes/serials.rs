@@ -1,12 +1,13 @@
 //! Series routes: list, view, update metadata, poster upload, delete.
 
 use crate::error::{ApiError, ApiResult};
-use crate::models::series::{SeriesDetail, SeriesList};
+use crate::models::series::{Episode, EpisodeView, SeriesDetail, SeriesList};
 use crate::services::media;
+use crate::services::posters;
 use crate::state::AppState;
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
-use axum::Json;
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -22,6 +23,14 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         )
         .route("/{id}/poster", axum::routing::post(upload_poster))
         .route("/{id}/backdrop", axum::routing::post(upload_backdrop))
+        .route(
+            "/{id}/episodes/{episode_id}/poster",
+            axum::routing::post(regenerate_episode_poster),
+        )
+        .route(
+            "/{id}/posters",
+            axum::routing::post(regenerate_series_posters),
+        )
 }
 
 async fn list(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SeriesList>>> {
@@ -32,7 +41,9 @@ async fn get_one(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SeriesDetail>> {
-    let detail = media::get_series_detail(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    let detail = media::get_series_detail(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(detail))
 }
 
@@ -52,8 +63,13 @@ async fn update_one(
     if !auth.user.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    let series = media::get_series_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
-    let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or(series.title);
+    let series = media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let title = req
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(series.title);
     let description = req.description.or(series.description);
     let year = req.year.or(series.year);
 
@@ -65,7 +81,9 @@ async fn update_one(
         .execute(&state.pool)
         .await?;
 
-    let updated = media::get_series_detail(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    let updated = media::get_series_detail(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(updated))
 }
 
@@ -96,13 +114,22 @@ async fn upload_poster(
     if !auth.user.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    media::get_series_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
 
     let mut uploaded: Option<(Bytes, String)> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+    {
         if field.name() == Some("poster") {
             let ctype = field.content_type().map(|s| s.to_string());
-            let data = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
             if data.is_empty() {
                 return Err(ApiError::bad_request("Empty poster file"));
             }
@@ -113,7 +140,10 @@ async fn upload_poster(
         return Err(ApiError::bad_request("Missing poster file"));
     };
 
-    if let Some(old) = media::get_series_row(&state.pool, &id).await?.and_then(|s| s.poster_path) {
+    if let Some(old) = media::get_series_row(&state.pool, &id)
+        .await?
+        .and_then(|s| s.poster_path)
+    {
         let _ = std::fs::remove_file(state.data_dir.join(old));
     }
 
@@ -124,7 +154,9 @@ async fn upload_poster(
         .execute(&state.pool)
         .await?;
 
-    let updated = media::get_series_detail(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    let updated = media::get_series_detail(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(updated))
 }
 
@@ -137,13 +169,22 @@ async fn upload_backdrop(
     if !auth.user.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    media::get_series_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
 
     let mut uploaded: Option<(Bytes, String)> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+    {
         if field.name() == Some("backdrop") {
             let ctype = field.content_type().map(|s| s.to_string());
-            let data = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
             if data.is_empty() {
                 return Err(ApiError::bad_request("Empty backdrop file"));
             }
@@ -154,7 +195,10 @@ async fn upload_backdrop(
         return Err(ApiError::bad_request("Missing backdrop file"));
     };
 
-    if let Some(old) = media::get_series_row(&state.pool, &id).await?.and_then(|s| s.backdrop_path) {
+    if let Some(old) = media::get_series_row(&state.pool, &id)
+        .await?
+        .and_then(|s| s.backdrop_path)
+    {
         let _ = std::fs::remove_file(state.data_dir.join(old));
     }
 
@@ -165,8 +209,133 @@ async fn upload_backdrop(
         .execute(&state.pool)
         .await?;
 
-    let updated = media::get_series_detail(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    let updated = media::get_series_detail(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(updated))
+}
+
+/// Load an episode only when it really belongs to `series_id`, so the
+/// regeneration endpoint cannot be used to touch another series.
+async fn episode_of_series(
+    state: &AppState,
+    series_id: &str,
+    episode_id: &str,
+) -> ApiResult<Episode> {
+    sqlx::query_as::<_, Episode>(
+        "SELECT e.* FROM episodes e JOIN seasons s ON s.id = e.season_id
+         WHERE e.id = ?1 AND s.series_id = ?2",
+    )
+    .bind(episode_id)
+    .bind(series_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+/// Regenerate one poster with a fresh filename (cache-busting) and remove the
+/// previous file. This is the only path that runs FFmpeg on demand; normal
+/// page loads never do.
+async fn regenerate_episode(
+    state: &AppState,
+    series_id: &str,
+    episode_id: &str,
+) -> ApiResult<Episode> {
+    let mut episode = episode_of_series(state, series_id, episode_id).await?;
+    let video = state.data_dir.join(&episode.file_path);
+    if !video.is_file() {
+        return Err(ApiError::NotFound);
+    }
+    let posters_dir = state.data_dir.join("posters");
+    let filename = format!("episode-{}", Uuid::new_v4());
+    let rel = posters::generate_episode_poster(
+        &state.config.ffmpeg_path,
+        &video,
+        &posters_dir,
+        &filename,
+        episode.duration_seconds.map(|d| d as f64),
+    )
+    .await?;
+    if let Some(old) = &episode.poster_path {
+        posters::remove_poster(&posters_dir, old).await;
+    }
+    sqlx::query("UPDATE episodes SET poster_path = ?1 WHERE id = ?2")
+        .bind(&rel)
+        .bind(episode_id)
+        .execute(&state.pool)
+        .await?;
+    episode.poster_path = Some(rel);
+    Ok(episode)
+}
+
+async fn regenerate_episode_poster(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+    Path((id, episode_id)): Path<(String, String)>,
+) -> ApiResult<Json<EpisodeView>> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let episode = regenerate_episode(&state, &id, &episode_id).await?;
+    Ok(Json(EpisodeView::from_episode(
+        &episode,
+        media::POSTER_BASE,
+    )))
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+struct RegeneratePosters {
+    /// Regenerate even episodes that already have a poster.
+    #[serde(default)]
+    force: bool,
+}
+
+async fn regenerate_series_posters(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<RegeneratePosters>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let episodes: Vec<Episode> = sqlx::query_as(
+        "SELECT e.* FROM episodes e JOIN seasons s ON s.id = e.season_id
+         WHERE s.series_id = ?1 ORDER BY s.number, e.number",
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut regenerated = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = Vec::new();
+    for episode in &episodes {
+        let has_file = episode
+            .poster_path
+            .as_ref()
+            .map(|p| state.data_dir.join("posters").join(p).is_file())
+            .unwrap_or(false);
+        if !req.force && has_file {
+            skipped += 1;
+            continue;
+        }
+        match regenerate_episode(&state, &id, &episode.id).await {
+            Ok(_) => regenerated += 1,
+            Err(e) => failed.push(format!("{}: {e}", episode.id)),
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "regenerated": regenerated,
+        "skipped": skipped,
+        "failed": failed,
+    })))
 }
 
 async fn delete_one(
@@ -177,7 +346,9 @@ async fn delete_one(
     if !auth.user.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    let series = media::get_series_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    let series = media::get_series_row(&state.pool, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     if let Some(poster) = &series.poster_path {
         let p = state.data_dir.join(poster);
         let _ = std::fs::remove_file(p);
@@ -186,6 +357,59 @@ async fn delete_one(
         let p = state.data_dir.join(backdrop);
         let _ = std::fs::remove_file(p);
     }
+
+    // Generated episode posters and HLS packages are not FK-bound to the
+    // series row; remove them explicitly so deleting a show frees its cache.
+    let episodes: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT e.id, e.poster_path FROM episodes e
+         JOIN seasons s ON s.id = e.season_id WHERE s.series_id = ?1",
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await?;
+    let hls_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT pm.hls_path FROM prepared_media pm
+         JOIN episodes e ON e.id = pm.media_id
+         JOIN seasons s ON s.id = e.season_id
+         WHERE pm.media_type = 'episode' AND s.series_id = ?1",
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await?;
+    let posters_dir = state.data_dir.join("posters");
+    for (_, poster) in &episodes {
+        if let Some(poster) = poster {
+            posters::remove_poster(&posters_dir, poster).await;
+        }
+    }
+    for hls in &hls_paths {
+        let path = state.data_dir.join(hls);
+        if path.starts_with(&state.data_dir) {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        }
+    }
+    sqlx::query(
+        "DELETE FROM prepared_media WHERE media_type = 'episode' AND media_id IN
+         (SELECT e.id FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.series_id = ?1)",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM prepared_variants WHERE media_type = 'episode' AND media_id IN
+         (SELECT e.id FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.series_id = ?1)",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM variant_jobs WHERE media_type = 'episode' AND media_id IN
+         (SELECT e.id FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.series_id = ?1)",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await?;
+
     media::delete_series(&state.pool, &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

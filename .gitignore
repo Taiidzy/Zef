@@ -27,3 +27,6 @@ Thumbs.db
 !.vscode/extensions.json
 *.swp
 *.swo
+
+# Local transcoder output when run directly from transcoder/
+transcode-cache/
