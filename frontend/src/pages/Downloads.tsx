@@ -98,8 +98,14 @@ export default function Downloads() {
   const [cleaningUp, setCleaningUp] = useState(false)
 
   useEffect(() => {
-    const t = setInterval(reload, 5000)
+    const t = setInterval(() => {
+      reload()
+      // Import progress lives in its own list: without its own tick the
+      // job cards froze at the values they had when the page mounted.
+      jobs.reload()
+    }, 5000)
     return () => clearInterval(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload])
 
   const list = useMemo(() => {
@@ -137,7 +143,9 @@ export default function Downloads() {
     try {
       if (kind === 'pause') await api.post(`/downloads/${hash}/pause`)
       else if (kind === 'resume') await api.post(`/downloads/${hash}/resume`)
-      else await api.del(`/downloads/${hash}`, { delete_files: files })
+      // The backend reads `delete_files` from the query string — a JSON body
+      // on DELETE was silently ignored, so "remove the files too" never did.
+      else await api.del(`/downloads/${hash}?delete_files=${files ? 'true' : 'false'}`)
       reload()
     } catch {
       /* ignore */
@@ -338,9 +346,14 @@ export default function Downloads() {
                           <FiPause size={15} />
                         </Button>
                       )}
-                      <Button variant="danger" size="icon" onClick={() => setDeleteFor(d)} title="Удалить">
-                        <FiTrash2 size={15} />
-                      </Button>
+                      {/* Only torrents added through Zef are deletable from
+                          here — hand-added ones (an ISO, a seedbox sync)
+                          stay untouchable in any deletion scenario. */}
+                      {d.zef_added && (
+                        <Button variant="danger" size="icon" onClick={() => setDeleteFor(d)} title="Удалить">
+                          <FiTrash2 size={15} />
+                        </Button>
+                      )}
                     </div>
                     )}
 

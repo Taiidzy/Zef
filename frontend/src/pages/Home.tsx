@@ -4,7 +4,7 @@ import { motion } from 'motion/react'
 import { FiArrowRight, FiDownload, FiFilm, FiFolder } from 'react-icons/fi'
 import { api } from '../services/api'
 import { useApi } from '../hooks/useApi'
-import type { ContinueItem, Download, Film, SeriesList } from '../types'
+import type { ContinueItem, Download, Film, SeriesDetail, SeriesList } from '../types'
 import { Button, Chip, EmptyState, ProgressBar, Skeleton } from '../components/ui'
 import { Hero, HeroFallback } from '../components/media/Hero'
 import { PosterCard } from '../components/media/PosterCard'
@@ -110,7 +110,24 @@ export default function Home() {
                 description: featured.description,
                 poster: featured.poster_url,
                 mediaType: featured.mediaType,
-                onWatch: () => navigate(`/watch/${featured.mediaType}/${featured.id}`),
+                // `/watch/series/{id}` is not a playable media type: the
+                // player only knows `film` and `episode`, so a series hero
+                // used to open a dead page with a 400. Enter the first
+                // episode instead (or the series page when it has none).
+                onWatch: () => {
+                  if (featured.mediaType === 'film') {
+                    navigate(`/watch/film/${featured.id}`)
+                    return
+                  }
+                  api
+                    .get<SeriesDetail>(`/serials/${featured.id}`)
+                    .then((s) => {
+                      const first = s.seasons[0]?.episodes[0]
+                      if (first) navigate(`/watch/episode/${first.id}`)
+                      else navigate(`/serials/${featured.id}`)
+                    })
+                    .catch(() => navigate(`/serials/${featured.id}`))
+                },
               }}
               showNav={items.length > 1}
               onPrev={() => goHero(-1)}

@@ -29,7 +29,11 @@ export default function ImportReviewModal({
   // Once started, the job runs on the server; we poll until it is done.
   const [job, setJob] = useState<ImportJob | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const jobIdRef = useRef<number | null>(null)
+  // Job id in state, not a ref: React batches the two `set` calls inside
+  // `confirm` into one render, so a `starting` flag could never restart the
+  // polling effect below — the button spun forever while the job actually
+  // ran on the server.
+  const [jobId, setJobId] = useState<number | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -41,7 +45,7 @@ export default function ImportReviewModal({
     setPosterFile(null)
     setPosterPreview(null)
     setJob(null)
-    jobIdRef.current = null
+    setJobId(null)
     api
       .get<ImportPreview>(`/downloads/${hash}/preview`)
       .then((p) => {
@@ -53,9 +57,10 @@ export default function ImportReviewModal({
       .finally(() => setLoading(false))
   }, [open, hash])
 
-  // Poll the job while it runs. Also fires after the first "start" tick.
+  // Poll the job while it exists. Keyed on the job id so the first poll
+  // starts as soon as the server confirms the job.
   useEffect(() => {
-    if (jobIdRef.current === null) return
+    if (jobId === null) return
     let alive = true
     const finish = async (job: ImportJob) => {
       // Attach the chosen poster to everything the import created, reusing
@@ -74,25 +79,22 @@ export default function ImportReviewModal({
       onClose()
     }
     const tick = async () => {
-      const id = jobIdRef.current
-      if (id === null) return
       try {
-        const j = await api.get<ImportJob>(`/downloads/jobs/${id}`)
+        const j = await api.get<ImportJob>(`/downloads/jobs/${jobId}`)
         if (!alive) return
         setJob(j)
         if (j.status === 'completed') {
           await finish(j)
           return
         }
-        if (j.status === 'failed') {
-          setError(j.error || 'Ошибка импорта')
+        if (j.status === 'failed' || j.status === 'cancelled') {
+          setError(j.status === 'failed' ? j.error || 'Ошибка импорта' : 'Импорт отменён')
           setJob(null)
-          jobIdRef.current = null
+          setJobId(null)
           return
         }
-        if (j.status === 'running') {
-          timer = window.setTimeout(tick, 1000)
-        }
+        // queued / running / paused: keep polling.
+        timer = window.setTimeout(tick, 1000)
       } catch {
         if (!alive) return
         timer = window.setTimeout(tick, 1000)
@@ -104,7 +106,7 @@ export default function ImportReviewModal({
       clearTimeout(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [starting])
+  }, [jobId])
 
   const onFile = (f: File | undefined) => {
     if (!f) return
@@ -125,19 +127,21 @@ export default function ImportReviewModal({
         title: edited && title.trim() ? title.trim() : undefined,
         description: description.trim() ? description.trim() : undefined,
       })
-      jobIdRef.current = res.job_id
-      // The effect above picks up the job id and starts polling.
+      // The polling effect is keyed on the job id and starts immediately.
+      setJobId(res.job_id)
       setStarting(false)
-      setStarting(true)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Ошибка импорта')
       setStarting(false)
     }
   }
 
-  const running = job?.status === 'running'
+  const running = job?.status === 'running' || job?.status === 'queued'
   const unitLabel = job?.kind === 'series' ? 'серий' : job?.kind === 'film' ? 'фильмов' : 'файлов'
-  const phaseTitle = job?.phase === 'validating' ? 'Проверка файлов…' : 'Копирование в библиотеку'
+  const phaseTitle =
+    job?.phase === 'validating' || job?.phase === 'queued'
+      ? 'Проверка файлов…'
+      : 'Копирование в библиотеку'
 
   return (
     <Modal open={open} onClose={onClose} size="max-w-2xl">
@@ -246,7 +250,7 @@ export default function ImportReviewModal({
         {!running ? (
           <>
             <Button variant="ghost" onClick={onClose}>Отмена</Button>
-            <Button variant="primary" onClick={confirm} loading={starting} disabled={loading || !preview}>
+            <Button variant="primary" onClick={confirm} loading={starting || jobId !== null} disabled={loading || !preview}>
               Начать импорт
             </Button>
           </>

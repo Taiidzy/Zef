@@ -141,20 +141,26 @@ export default function UploadModal({ open, onClose, onUploaded }: UploadFilesPr
     setBusy(true)
     setGlobalError('')
     try {
+      // Counted locally: `items` in this closure is the pre-loop snapshot,
+      // so re-reading state here would always report "0 done" and show a
+      // false "some files failed" error after a fully successful upload.
+      let ok = 0
+      let failed = 0
       for (let i = 0; i < items.length; i++) {
         const it = items[i]
         if (it.status !== 'pending') continue
         setItems((prev) => prev.map((p, idx) => (idx === i ? { ...p, status: 'uploading', error: undefined } : p)))
         try {
           await uploadOne(it, i)
+          ok++
           setItems((prev) => prev.map((p, idx) => (idx === i ? { ...p, status: 'done', progress: 1 } : p)))
         } catch (e) {
+          failed++
           setItems((prev) => prev.map((p, idx) => (idx === i ? { ...p, status: 'error', error: e instanceof Error ? e.message : 'Ошибка загрузки' } : p)))
         }
       }
-      const done = items.filter((it) => it.status === 'done').length
-      setGlobalError(done === items.length ? '' : 'Часть файлов не загрузилась')
-      onUploaded()
+      setGlobalError(failed > 0 ? `Не удалось загрузить: ${failed} из ${ok + failed}` : '')
+      if (ok > 0) onUploaded()
     } finally {
       runningRef.current = false
       setBusy(false)
