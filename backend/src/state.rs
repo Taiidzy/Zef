@@ -16,4 +16,6 @@ pub struct AppState {
     pub task_processes: crate::services::import_jobs::TaskProcesses,
     /// Client for the separate on-the-fly transcoder service.
     pub transcoder: crate::services::transcoder::Transcoder,
+    /// Progress of background episode-poster regeneration batches.
+    pub poster_batches: crate::services::poster_batch::PosterBatches,
 }

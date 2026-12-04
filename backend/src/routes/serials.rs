@@ -31,6 +31,23 @@ pub fn router() -> axum::Router<Arc<AppState>> {
             "/{id}/posters",
             axum::routing::post(regenerate_series_posters),
         )
+        .route(
+            "/{id}/posters/status",
+            axum::routing::get(series_posters_status),
+        )
+}
+
+/// Progress of the background poster batch for one series. Admin-only,
+/// matching the endpoint that starts it.
+async fn series_posters_status(
+    State(state): State<Arc<AppState>>,
+    auth: crate::auth::session::AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<crate::services::poster_batch::PosterBatch>> {
+    if !auth.user.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(Json(state.poster_batches.get(&id)))
 }
 
 async fn list(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SeriesList>>> {
@@ -298,7 +315,7 @@ async fn regenerate_series_posters(
     auth: crate::auth::session::AuthUser,
     Path(id): Path<String>,
     Json(req): Json<RegeneratePosters>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
     if !auth.user.is_admin() {
         return Err(ApiError::Forbidden);
     }
@@ -313,10 +330,11 @@ async fn regenerate_series_posters(
     .fetch_all(&state.pool)
     .await?;
 
-    let mut regenerated = 0usize;
+    // Split into "to do" and "already has a poster" up front so the spawned
+    // task knows its total and the response is meaningful immediately.
+    let mut todo: Vec<Episode> = Vec::new();
     let mut skipped = 0usize;
-    let mut failed = Vec::new();
-    for episode in &episodes {
+    for episode in episodes {
         let has_file = episode
             .poster_path
             .as_ref()
@@ -324,18 +342,45 @@ async fn regenerate_series_posters(
             .unwrap_or(false);
         if !req.force && has_file {
             skipped += 1;
-            continue;
-        }
-        match regenerate_episode(&state, &id, &episode.id).await {
-            Ok(_) => regenerated += 1,
-            Err(e) => failed.push(format!("{}: {e}", episode.id)),
+        } else {
+            todo.push(episode);
         }
     }
-    Ok(Json(serde_json::json!({
-        "regenerated": regenerated,
-        "skipped": skipped,
-        "failed": failed,
-    })))
+
+    // One FFmpeg run per episode: a big show would hold this request open
+    // for minutes and time out at the reverse proxy. Run it in the
+    // background and let the client poll `GET .../posters/status`.
+    let Some(token) = state.poster_batches.begin(&id, todo.len(), skipped) else {
+        // Another batch for this series is already running: report it so
+        // the client polls the existing one instead of starting a second.
+        return Ok((
+            axum::http::StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "started": false,
+                "already_running": true,
+                "status": state.poster_batches.get(&id),
+            })),
+        ));
+    };
+    let task_state = state.clone();
+    let series_id = id.clone();
+    tokio::spawn(async move {
+        for episode in todo {
+            let failure = match regenerate_episode(&task_state, &series_id, &episode.id).await {
+                Ok(_) => None,
+                Err(e) => Some(format!("{}: {e}", episode.id)),
+            };
+            task_state.poster_batches.record(&series_id, token, failure);
+        }
+        task_state.poster_batches.finish(&series_id, token);
+    });
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "started": true,
+            "status": state.poster_batches.get(&id),
+        })),
+    ))
 }
 
 async fn delete_one(

@@ -62,6 +62,7 @@ async fn main() {
         task_events: services::import_jobs::TaskEvents::new(),
         task_processes: services::import_jobs::TaskProcesses::default(),
         transcoder,
+        poster_batches: services::poster_batch::PosterBatches::default(),
     });
 
     // Background maintenance tasks.

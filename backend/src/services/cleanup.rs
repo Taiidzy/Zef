@@ -281,6 +281,7 @@ mod tests {
             transcoder: crate::services::transcoder::Transcoder::new(
                 crate::config::TranscoderConfig::disabled(),
             ),
+            poster_batches: crate::services::poster_batch::PosterBatches::default(),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");
@@ -309,6 +310,7 @@ mod tests {
             transcoder: crate::services::transcoder::Transcoder::new(
                 crate::config::TranscoderConfig::disabled(),
             ),
+            poster_batches: crate::services::poster_batch::PosterBatches::default(),
         });
 
         let err = cleanup_now(&state, &dl).await.expect_err("must be rejected");

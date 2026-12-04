@@ -10,3 +10,4 @@ pub mod media;
 pub mod streaming;
 pub mod transcoder;
 pub mod posters;
+pub mod poster_batch;

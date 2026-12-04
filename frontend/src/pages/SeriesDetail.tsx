@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { motion, AnimatePresence } from 'motion/react'
 import {
@@ -34,8 +34,11 @@ function fmtDuration(sec: number | null | undefined) {
   return `${m} мин`
 }
 
-interface PosterBulkResult {
-  regenerated: number
+/** Progress of the background poster batch (`GET .../posters/status`). */
+interface PosterBatchStatus {
+  running: boolean
+  total: number
+  done: number
   skipped: number
   failed: string[]
 }
@@ -54,6 +57,15 @@ export default function SeriesDetailPage() {
   const [progressMap, setProgressMap] = useState<Record<string, WatchProgress | null>>({})
   const [regenId, setRegenId] = useState<string | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
+  // Poster batches keep running on the server after this page unmounts;
+  // polling must stop so we do not update state on a dead component.
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const [posterMessage, setPosterMessage] = useState('')
 
   const s = series.data
@@ -131,22 +143,36 @@ export default function SeriesDetailPage() {
     setBulkBusy(true)
     setPosterMessage('')
     try {
-      const res = await api.post<PosterBulkResult>(`/serials/${s.id}/posters`, {
-        force: false,
-      })
-      const failed = res.failed.length ? `, ошибок: ${res.failed.length}` : ''
-      setPosterMessage(
-        res.regenerated
-          ? `Создано постеров: ${res.regenerated}${failed}`
-          : `Все серии уже имеют постер${failed}`,
-      )
-      await series.reload()
+      // One FFmpeg run per episode: doing this inside the request made big
+      // shows hold it open until the proxy timed out. The server runs the
+      // batch in the background; we only poll its counters here.
+      await api.post(`/serials/${s.id}/posters`, { force: false })
+      for (;;) {
+        const st = await api.get<PosterBatchStatus>(`/serials/${s.id}/posters/status`)
+        if (!mountedRef.current) return
+        if (st.running) {
+          setPosterMessage(`Создано ${st.done} из ${st.total}…`)
+          await new Promise((r) => setTimeout(r, 700))
+          continue
+        }
+        const failed = st.failed.length ? `, ошибок: ${st.failed.length}` : ''
+        const made = st.total - st.failed.length
+        setPosterMessage(
+          st.total
+            ? `Создано постеров: ${made}${failed}`
+            : `Все серии уже имеют постер${failed}`,
+        )
+        break
+      }
+      if (mountedRef.current) await series.reload()
     } catch (e) {
-      setPosterMessage(
-        `Не удалось создать постеры: ${e instanceof Error ? e.message : 'ошибка'}`,
-      )
+      if (mountedRef.current) {
+        setPosterMessage(
+          `Не удалось создать постеры: ${e instanceof Error ? e.message : 'ошибка'}`,
+        )
+      }
     } finally {
-      setBulkBusy(false)
+      if (mountedRef.current) setBulkBusy(false)
     }
   }
 
