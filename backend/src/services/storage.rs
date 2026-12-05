@@ -13,7 +13,7 @@
 
 use crate::error::ApiResult;
 use sqlx::SqlitePool;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub async fn cleanup(
     pool: &SqlitePool,
@@ -54,6 +54,52 @@ pub async fn cleanup(
     );
 
     Ok(serde_json::json!({ "ok": true, "keep_downloads": keep_downloads }))
+}
+
+/// Resolve a database-recorded relative path under `base` for deletion or
+/// reading. Refuses absolute paths and any `..` component so a tampered (or
+/// legacy) row can never point Zef outside its own storage. A plain
+/// `Path::starts_with` check is not enough: `data/x/../../etc` still
+/// "starts with" `data` lexically while resolving to `/etc`.
+pub fn owned_path(base: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel);
+    if rel.is_absolute() {
+        return None;
+    }
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    Some(base.join(rel))
+}
+
+/// Delete `base/<rel>` when the path is genuinely inside `base`; otherwise
+/// refuse and log — never follow a path out of Zef's storage.
+pub fn remove_owned_file(base: &Path, rel: &str) {
+    match owned_path(base, rel) {
+        Some(path) => {
+            let _ = std::fs::remove_file(path);
+        }
+        None => tracing::warn!(
+            "refusing to delete {rel:?}: outside of {}",
+            base.display()
+        ),
+    }
+}
+
+/// [`owned_path`] + `remove_dir_all`, for HLS packages.
+pub async fn remove_owned_dir(base: &Path, rel: &str) {
+    match owned_path(base, rel) {
+        Some(path) => {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        }
+        None => tracing::warn!(
+            "refusing to delete directory {rel:?}: outside of {}",
+            base.display()
+        ),
+    }
 }
 
 /// Remove everything inside `<base>/<sub>` (files and subdirectories),
@@ -135,5 +181,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn owned_path_keeps_paths_inside_the_data_dir() {
+        let base = Path::new("/data");
+        assert_eq!(
+            owned_path(base, "posters/a.jpg"),
+            Some(PathBuf::from("/data/posters/a.jpg"))
+        );
+        assert_eq!(
+            owned_path(base, "films/uuid.hls/index.m3u8"),
+            Some(PathBuf::from("/data/films/uuid.hls/index.m3u8"))
+        );
+    }
+
+    #[test]
+    fn owned_path_refuses_escaping_and_absolute_paths() {
+        let base = Path::new("/data");
+        // `starts_with` alone would accept this: it still lexically starts
+        // with /data while resolving to /etc.
+        assert_eq!(owned_path(base, "films/../../etc/passwd"), None);
+        assert_eq!(owned_path(base, ".."), None);
+        assert_eq!(owned_path(base, "/etc/passwd"), None);
+        assert_eq!(owned_path(base, "posters/../../secret"), None);
     }
 }

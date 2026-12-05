@@ -68,14 +68,31 @@ pub async fn get_series_detail(pool: &SqlitePool, id: &str) -> ApiResult<Option<
             .fetch_all(pool)
             .await?;
 
+    // One query for every episode instead of one per season (N+1). The
+    // `season_id, number` order preserves the per-season numbering the UI
+    // expects after grouping.
+    let mut by_season: std::collections::HashMap<String, Vec<Episode>> =
+        std::collections::HashMap::new();
+    if !seasons.is_empty() {
+        let sql = format!(
+            "SELECT * FROM episodes WHERE season_id IN ({}) ORDER BY season_id, number",
+            crate::utils::in_placeholders(seasons.len())
+        );
+        let mut query = sqlx::query_as::<_, Episode>(sqlx::AssertSqlSafe(sql));
+        for season in &seasons {
+            query = query.bind(&season.id);
+        }
+        for episode in query.fetch_all(pool).await? {
+            by_season
+                .entry(episode.season_id.clone())
+                .or_default()
+                .push(episode);
+        }
+    }
+
     let mut season_views = Vec::new();
     for season in &seasons {
-        let episodes: Vec<Episode> = sqlx::query_as(
-            "SELECT * FROM episodes WHERE season_id = ?1 ORDER BY number",
-        )
-        .bind(&season.id)
-        .fetch_all(pool)
-        .await?;
+        let episodes = by_season.remove(&season.id).unwrap_or_default();
         season_views.push(SeasonView {
             id: season.id.clone(),
             number: season.number,

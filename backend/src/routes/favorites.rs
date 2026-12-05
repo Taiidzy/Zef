@@ -3,10 +3,13 @@
 use crate::auth::session::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::models::favorite::{AddFavoriteRequest, Favorite, FavoriteView};
+use crate::models::film::Film;
+use crate::models::series::Series;
 use crate::services::media;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub fn router() -> axum::Router<Arc<AppState>> {
@@ -25,18 +28,66 @@ async fn list(
             .fetch_all(&state.pool)
             .await?;
 
+    // Batch the lookups: one query per media type instead of one per row (N+1).
+    let film_ids: Vec<&str> = rows
+        .iter()
+        .filter(|f| f.media_type == "film")
+        .map(|f| f.media_id.as_str())
+        .collect();
+    let series_ids: Vec<&str> = rows
+        .iter()
+        .filter(|f| f.media_type == "series")
+        .map(|f| f.media_id.as_str())
+        .collect();
+
+    let mut films: HashMap<String, Film> = HashMap::new();
+    if !film_ids.is_empty() {
+        let sql = format!(
+            "SELECT * FROM films WHERE id IN ({})",
+            crate::utils::in_placeholders(film_ids.len())
+        );
+        let mut query = sqlx::query_as::<_, Film>(sqlx::AssertSqlSafe(sql));
+        for id in &film_ids {
+            query = query.bind(*id);
+        }
+        for film in query.fetch_all(&state.pool).await? {
+            films.insert(film.id.clone(), film);
+        }
+    }
+
+    let mut series_map: HashMap<String, Series> = HashMap::new();
+    if !series_ids.is_empty() {
+        let sql = format!(
+            "SELECT * FROM series WHERE id IN ({})",
+            crate::utils::in_placeholders(series_ids.len())
+        );
+        let mut query = sqlx::query_as::<_, Series>(sqlx::AssertSqlSafe(sql));
+        for id in &series_ids {
+            query = query.bind(*id);
+        }
+        for series in query.fetch_all(&state.pool).await? {
+            series_map.insert(series.id.clone(), series);
+        }
+    }
+
     let mut items = Vec::new();
     for row in rows {
         let (media_type, media_id, title, year, poster_url) = match row.media_type.as_str() {
-            "film" => match media::get_film(&state.pool, &row.media_id).await? {
-                Some(f) => (row.media_type, f.id, f.title, f.year, f.poster_url),
+            "film" => match films.get(&row.media_id) {
+                Some(f) => (
+                    row.media_type.clone(),
+                    f.id.clone(),
+                    f.title.clone(),
+                    f.year,
+                    media::poster_url(&f.poster_path),
+                ),
                 None => continue,
             },
-            "series" => match media::get_series_row(&state.pool, &row.media_id).await? {
+            "series" => match series_map.get(&row.media_id) {
                 Some(s) => (
-                    row.media_type,
-                    s.id,
-                    s.title,
+                    row.media_type.clone(),
+                    s.id.clone(),
+                    s.title.clone(),
                     s.year,
                     media::poster_url(&s.poster_path),
                 ),

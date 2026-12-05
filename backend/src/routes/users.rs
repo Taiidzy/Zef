@@ -177,15 +177,15 @@ async fn update_me(
     Json(req): Json<UpdateMePayload>,
 ) -> ApiResult<Json<PublicUser>> {
     // Optionally change password.
-    if req.new_password.is_some() {
+    if let Some(new_password) = &req.new_password {
         let current = req.current_password.clone().unwrap_or_default();
         if !passwords::verify_password(&current, &auth.user.password_hash) {
             return Err(ApiError::Unauthorized);
         }
-        if req.new_password.as_ref().map(|p| p.len()).unwrap_or(0) < 6 {
+        if new_password.len() < 6 {
             return Err(ApiError::bad_request("New password must be at least 6 characters"));
         }
-        let hash = passwords::hash_password(req.new_password.as_ref().unwrap())?;
+        let hash = passwords::hash_password(new_password)?;
         sqlx::query("UPDATE users SET password_hash = ?1 WHERE id = ?2")
             .bind(&hash)
             .bind(auth.user.id)

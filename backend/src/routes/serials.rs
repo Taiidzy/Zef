@@ -2,8 +2,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::models::series::{Episode, EpisodeView, SeriesDetail, SeriesList};
-use crate::services::media;
-use crate::services::posters;
+use crate::services::{media, posters, storage};
 use crate::state::AppState;
 use axum::Json;
 use axum::body::Bytes;
@@ -117,8 +116,12 @@ async fn save_image(state: &AppState, data: Bytes, ctype: String) -> ApiResult<S
     let ext = poster_extension(Some(&ctype));
     let rel = format!("{}.{ext}", Uuid::new_v4());
     let posters_dir = state.data_dir.join("posters");
-    std::fs::create_dir_all(&posters_dir).ok();
-    std::fs::write(posters_dir.join(&rel), &data).map_err(ApiError::Io)?;
+    tokio::fs::create_dir_all(&posters_dir)
+        .await
+        .map_err(ApiError::Io)?;
+    tokio::fs::write(posters_dir.join(&rel), &data)
+        .await
+        .map_err(ApiError::Io)?;
     Ok(rel)
 }
 
@@ -161,7 +164,7 @@ async fn upload_poster(
         .await?
         .and_then(|s| s.poster_path)
     {
-        let _ = std::fs::remove_file(state.data_dir.join(old));
+        storage::remove_owned_file(&state.data_dir, &old);
     }
 
     let rel = save_image(&state, data, ctype).await?;
@@ -216,7 +219,7 @@ async fn upload_backdrop(
         .await?
         .and_then(|s| s.backdrop_path)
     {
-        let _ = std::fs::remove_file(state.data_dir.join(old));
+        storage::remove_owned_file(&state.data_dir, &old);
     }
 
     let rel = save_image(&state, data, ctype).await?;
@@ -259,10 +262,9 @@ async fn regenerate_episode(
     episode_id: &str,
 ) -> ApiResult<Episode> {
     let mut episode = episode_of_series(state, series_id, episode_id).await?;
-    let video = state.data_dir.join(&episode.file_path);
-    if !video.is_file() {
-        return Err(ApiError::NotFound);
-    }
+    let video = storage::owned_path(&state.data_dir, &episode.file_path)
+        .filter(|p| p.is_file())
+        .ok_or(ApiError::NotFound)?;
     let posters_dir = state.data_dir.join("posters");
     let filename = format!("episode-{}", Uuid::new_v4());
     let rel = posters::generate_episode_poster(
@@ -395,12 +397,10 @@ async fn delete_one(
         .await?
         .ok_or(ApiError::NotFound)?;
     if let Some(poster) = &series.poster_path {
-        let p = state.data_dir.join(poster);
-        let _ = std::fs::remove_file(p);
+        storage::remove_owned_file(&state.data_dir, poster);
     }
     if let Some(backdrop) = &series.backdrop_path {
-        let p = state.data_dir.join(backdrop);
-        let _ = std::fs::remove_file(p);
+        storage::remove_owned_file(&state.data_dir, backdrop);
     }
 
     // Generated episode posters and HLS packages are not FK-bound to the
@@ -428,10 +428,7 @@ async fn delete_one(
         }
     }
     for hls in &hls_paths {
-        let path = state.data_dir.join(hls);
-        if path.starts_with(&state.data_dir) {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-        }
+        storage::remove_owned_dir(&state.data_dir, hls).await;
     }
     sqlx::query(
         "DELETE FROM prepared_media WHERE media_type = 'episode' AND media_id IN

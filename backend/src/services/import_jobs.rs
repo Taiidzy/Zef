@@ -10,6 +10,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::download::Download;
 use crate::services::media::importer::{self, ForceKind, ProgressHandle};
 use crate::state::AppState;
+use futures::FutureExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -18,6 +19,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
+
+/// Human-readable text for a panic payload (job error column + logs).
+///
+/// Takes the `Box` by value: coercing `&Box<dyn Any>` to `&(dyn Any)` would
+/// downcast the `Box` itself and always report "unknown".
+pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
 
 /// In-process fan-out for durable import-job changes. The database remains
 /// authoritative; consumers reload after reconnect or a lagged notification.
@@ -195,60 +210,92 @@ pub async fn start_import(
     // Upload-backed imports own a storage reservation on their session; the
     // release hook below must know which session to finalize.
     let upload_sid = dl.hash.as_deref().and_then(|h| h.strip_prefix("upload:")).map(str::to_owned);
+    // A panic inside the worker must never leave the job row "running"
+    // forever or leak its registry entry: catch it, fail the row if it is
+    // still active, and always release the control.
     tokio::spawn(async move {
-        let permit = match IMPORT_PERMIT.clone().acquire_owned().await { Ok(p) => p, Err(_) => { release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await; return } };
-        if control.wait_ready().await.is_err() { state_cancelled(&st, job_id).await; release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await; st.task_processes.finish(TaskKind::Import, job_id); return; }
-        let _ = sqlx::query("UPDATE import_jobs SET status='running', phase='validating', updated_at=datetime('now') WHERE id=?1 AND status='queued'")
-            .bind(job_id).execute(&st.pool).await;
-        emit(&st.pool, &st.task_events, job_id).await;
-        let handle = ProgressHandle { pool: st.pool.clone(), job_id, events: Some(st.task_events.clone()), control: Some(control.clone()) };
-        let result = importer::import_download(
-            &st.pool,
-            &st.data_dir,
-            &st.config.ffprobe_path,
-            &st.config.ffmpeg_path,
-            download_id,
-            force,
-            title,
-            description,
-            Some(&handle),
-        )
-        .await;
-        if control.cancelled() {
-            state_cancelled(&st, job_id).await;
-        } else { match result {
-            Ok(outcome) => {
-                let film_ids = serde_json::to_string(&outcome.film_ids).unwrap_or_else(|_| "[]".into());
-                let series_ids = serde_json::to_string(&outcome.series_ids).unwrap_or_else(|_| "[]".into());
-                let _ = sqlx::query(
-                    "UPDATE import_jobs
-                     SET status = 'completed', phase = 'completed', error = NULL, film_ids = ?1, series_ids = ?2,
-                         updated_at = datetime('now')
-                     WHERE id = ?3",
-                )
-                .bind(film_ids)
-                .bind(series_ids)
-                .bind(job_id)
-                .execute(&st.pool)
-                .await;
-                emit(&st.pool, &st.task_events, job_id).await;
+        let body = async {
+            let permit = match IMPORT_PERMIT.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    state_cancelled(&st, job_id).await;
+                    release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await;
+                    st.task_processes.finish(TaskKind::Import, job_id);
+                    return;
+                }
+            };
+            if control.wait_ready().await.is_err() {
+                state_cancelled(&st, job_id).await;
+                release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await;
+                st.task_processes.finish(TaskKind::Import, job_id);
+                return;
             }
-            Err(e) => {
-                let _ = sqlx::query(
-                    "UPDATE import_jobs SET status = 'failed', phase = 'failed', error = ?1, updated_at = datetime('now') WHERE id = ?2",
-                )
-                .bind(e.to_string())
-                .bind(job_id)
-                .execute(&st.pool)
-                .await;
-                emit(&st.pool, &st.task_events, job_id).await;
-            }
-        }}
-        // Terminal outcome reached: release the upload reservation (no-op
-        // for torrent-backed imports and for already-finalized sessions).
-        release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await;
-        st.task_processes.finish(TaskKind::Import, job_id);
-        drop(permit);
+            let _ = sqlx::query("UPDATE import_jobs SET status='running', phase='validating', updated_at=datetime('now') WHERE id=?1 AND status='queued'")
+                .bind(job_id).execute(&st.pool).await;
+            emit(&st.pool, &st.task_events, job_id).await;
+            let handle = ProgressHandle { pool: st.pool.clone(), job_id, events: Some(st.task_events.clone()), control: Some(control.clone()) };
+            let result = importer::import_download(
+                &st.pool,
+                &st.data_dir,
+                &st.config.ffprobe_path,
+                &st.config.ffmpeg_path,
+                download_id,
+                force,
+                title,
+                description,
+                Some(&handle),
+            )
+            .await;
+            if control.cancelled() {
+                state_cancelled(&st, job_id).await;
+            } else { match result {
+                Ok(outcome) => {
+                    let film_ids = serde_json::to_string(&outcome.film_ids).unwrap_or_else(|_| "[]".into());
+                    let series_ids = serde_json::to_string(&outcome.series_ids).unwrap_or_else(|_| "[]".into());
+                    let _ = sqlx::query(
+                        "UPDATE import_jobs
+                         SET status = 'completed', phase = 'completed', error = NULL, film_ids = ?1, series_ids = ?2,
+                             updated_at = datetime('now')
+                         WHERE id = ?3",
+                    )
+                    .bind(film_ids)
+                    .bind(series_ids)
+                    .bind(job_id)
+                    .execute(&st.pool)
+                    .await;
+                    emit(&st.pool, &st.task_events, job_id).await;
+                }
+                Err(e) => {
+                    let _ = sqlx::query(
+                        "UPDATE import_jobs SET status = 'failed', phase = 'failed', error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    )
+                    .bind(e.to_string())
+                    .bind(job_id)
+                    .execute(&st.pool)
+                    .await;
+                    emit(&st.pool, &st.task_events, job_id).await;
+                }
+            }}
+            // Terminal outcome reached: release the upload reservation (no-op
+            // for torrent-backed imports and for already-finalized sessions).
+            release_upload_session(&st.pool, download_id, upload_sid.as_deref()).await;
+            st.task_processes.finish(TaskKind::Import, job_id);
+            drop(permit);
+        };
+        if let Err(panic) = std::panic::AssertUnwindSafe(body).catch_unwind().await {
+            tracing::error!(job = job_id, "import task panicked: {}", panic_message(panic));
+            // Only fail the row when it still claims to be alive: a cancel
+            // that raced the panic must keep its terminal state.
+            let _ = sqlx::query(
+                "UPDATE import_jobs SET status='failed', phase='failed', error='import task panicked', updated_at=datetime('now')
+                 WHERE id=?1 AND status IN ('queued','running','paused')",
+            )
+            .bind(job_id)
+            .execute(&st.pool)
+            .await;
+            emit(&st.pool, &st.task_events, job_id).await;
+            st.task_processes.finish(TaskKind::Import, job_id);
+        }
     });
 
     Ok(job_id)
@@ -330,6 +377,13 @@ pub async fn recover_after_restart(pool: &SqlitePool) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_message_reads_str_and_string_payloads() {
+        assert_eq!(panic_message(Box::new("boom")), "boom");
+        assert_eq!(panic_message(Box::new("owned".to_string())), "owned");
+        assert_eq!(panic_message(Box::new(42)), "unknown panic payload");
+    }
 
     async fn pool() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

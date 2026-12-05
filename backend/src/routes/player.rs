@@ -152,10 +152,8 @@ async fn playback_info(
     // the user did not ask to prefer Direct Play.
     let mut live: Option<Arc<transcoder::Session>> = None;
     let mut transcode_error: Option<String> = None;
-    let mut health_ok = false;
     if state.config.transcoder.enabled && transcoding.enabled {
         let health = state.transcoder.health().await;
-        health_ok = health.ok;
         if playback_mode != "direct_play" {
             if !health.ok {
                 transcode_error = Some(format!("транскодер недоступен: {}", health.detail));
@@ -278,7 +276,6 @@ async fn playback_info(
         subtitle,
         seasons,
     };
-    let _ = health_ok;
     Ok(Json(json!(info)).into_response())
 }
 
@@ -457,7 +454,7 @@ async fn prepared_path(
     .fetch_optional(&state.pool)
     .await?;
     Ok(path
-        .map(|p| state.data_dir.join(p))
+        .and_then(|p| crate::services::storage::owned_path(&state.data_dir, &p))
         .filter(|p| p.join("index.m3u8").is_file()))
 }
 

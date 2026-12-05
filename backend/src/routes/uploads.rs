@@ -220,9 +220,16 @@ async fn cancel(State(state): State<Arc<AppState>>, auth: crate::auth::session::
 pub async fn reap_stale(state: &Arc<AppState>) {
     // Pre-import sessions untouched for a week are dead. The row stays as
     // history; the reservation and the partial parts go away.
-    let abandoned: Vec<String> = sqlx::query_scalar(
+    let abandoned: Vec<String> = match sqlx::query_scalar(
         "SELECT id FROM upload_sessions WHERE status IN ('uploading','assembling') AND updated_at < datetime('now','-7 days')")
-        .fetch_all(&state.pool).await.unwrap_or_default();
+        .fetch_all(&state.pool).await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!("upload reaper: cannot list abandoned sessions: {e}");
+            Vec::new()
+        }
+    };
     for id in abandoned {
         let _ = sqlx::query("UPDATE upload_sessions SET status='failed',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1")
             .bind(&id).execute(&state.pool).await;
@@ -232,7 +239,7 @@ pub async fn reap_stale(state: &Arc<AppState>) {
     // `importing` with no live job means the import is over (or never
     // started). The one-hour grace covers the gap between the status flip
     // and the job row insert inside `complete`.
-    let stuck: Vec<String> = sqlx::query_scalar(
+    let stuck: Vec<String> = match sqlx::query_scalar(
         "SELECT us.id FROM upload_sessions us
          WHERE us.status = 'importing'
            AND us.updated_at < datetime('now','-1 hour')
@@ -241,7 +248,14 @@ pub async fn reap_stale(state: &Arc<AppState>) {
              JOIN downloads d ON d.id = j.download_id
              WHERE d.hash = 'upload:' || us.id
                AND j.status IN ('queued','running','paused'))")
-        .fetch_all(&state.pool).await.unwrap_or_default();
+        .fetch_all(&state.pool).await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!("upload reaper: cannot list stuck imports: {e}");
+            Vec::new()
+        }
+    };
     for id in stuck {
         let import_state: Option<String> = sqlx::query_scalar("SELECT d.import_state FROM downloads d WHERE d.hash = ?1")
             .bind(format!("upload:{id}")).fetch_optional(&state.pool).await.ok().flatten();

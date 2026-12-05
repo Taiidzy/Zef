@@ -14,6 +14,7 @@ use crate::services::media::preparer;
 use crate::services::settings;
 use crate::services::streaming;
 use crate::state::AppState;
+use futures::FutureExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -91,7 +92,8 @@ async fn prepared_meta(state: &Arc<AppState>, media_type: &str, media_id: &str) 
     let hls: String = sqlx::Row::get(&row, 0);
     let width: Option<u32> = sqlx::Row::get(&row, 1);
     let height: Option<u32> = sqlx::Row::get(&row, 2);
-    let hls_dir = state.data_dir.join(hls);
+    let hls_dir = crate::services::storage::owned_path(&state.data_dir, &hls)
+        .ok_or(ApiError::NotFound)?;
     if !hls_dir.join("index.m3u8").is_file() {
         return Err(ApiError::NotFound);
     }
@@ -298,127 +300,144 @@ pub async fn start_conversion(
     let st = state.clone();
     let hls = meta.hls.clone();
     let src_w = probe.width.unwrap_or(0);
+    // A panic inside the encoder must never leave the job "running" forever
+    // or leak its registry entry (same guard as import jobs).
     tokio::spawn(async move {
-        let slot = match acquire_encode_slot(&st.pool, &st.config, &control).await {
-            Ok(s) => s,
-            Err(_) => {
+        let body = async {
+            let slot = match acquire_encode_slot(&st.pool, &st.config, &control).await {
+                Ok(s) => s,
+                Err(_) => {
+                    state_cancelled(&st, job_id).await;
+                    st.task_processes.finish(TaskKind::Variant, job_id);
+                    return;
+                }
+            };
+            let _ = sqlx::query(
+                "UPDATE variant_jobs SET status='running', phase='encoding', updated_at=datetime('now') WHERE id=?1",
+            )
+            .bind(job_id)
+            .execute(&st.pool)
+            .await;
+
+            let tmp = hls.join(format!(".variant_{height}.partial"));
+            let target = hls.join(format!("video_{height}p"));
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+
+            let pool2 = st.pool.clone();
+            let ctl2 = control.clone();
+            let progress_cb = move |_secs: f64, pct: Option<f64>| -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                if let Some(p) = pct {
+                    let pool = pool2.clone();
+                    Box::pin(async move {
+                        let _ = sqlx::query(
+                            "UPDATE variant_jobs SET progress=?1, phase='encoding', updated_at=datetime('now') WHERE id=?2",
+                        )
+                        .bind((p / 100.0).clamp(0.0, 1.0))
+                        .bind(job_id)
+                        .execute(&pool)
+                        .await;
+                    })
+                } else {
+                    Box::pin(async {})
+                }
+            };
+
+            let threads = settings::get_i64(&st.pool, settings::KEY_FFMPEG_THREADS).await.unwrap_or(None);
+            let (preset, crf) = settings::ffmpeg_encode_params(&st.pool).await
+                .unwrap_or_else(|_| ("veryfast".into(), "22".into()));
+            let result = preparer::prepare_video_variant(
+                &st.config.ffmpeg_path,
+                &source,
+                &tmp,
+                &probe,
+                height,
+                &preset,
+                &crf,
+                threads,
+                Some(&ctl2),
+                progress_cb,
+            )
+            .await;
+
+            if control.cancelled() {
+                let _ = tokio::fs::remove_dir_all(&tmp).await;
                 state_cancelled(&st, job_id).await;
                 st.task_processes.finish(TaskKind::Variant, job_id);
+                drop(slot);
                 return;
             }
-        };
-        let _ = sqlx::query(
-            "UPDATE variant_jobs SET status='running', phase='encoding', updated_at=datetime('now') WHERE id=?1",
-        )
-        .bind(job_id)
-        .execute(&st.pool)
-        .await;
 
-        let tmp = hls.join(format!(".variant_{height}.partial"));
-        let target = hls.join(format!("video_{height}p"));
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
-
-        let pool2 = st.pool.clone();
-        let ctl2 = control.clone();
-        let progress_cb = move |_secs: f64, pct: Option<f64>| -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-            if let Some(p) = pct {
-                let pool = pool2.clone();
-                Box::pin(async move {
-                    let _ = sqlx::query(
-                        "UPDATE variant_jobs SET progress=?1, phase='encoding', updated_at=datetime('now') WHERE id=?2",
-                    )
-                    .bind((p / 100.0).clamp(0.0, 1.0))
-                    .bind(job_id)
-                    .execute(&pool)
-                    .await;
-                })
-            } else {
-                Box::pin(async {})
-            }
-        };
-
-        let threads = settings::get_i64(&st.pool, settings::KEY_FFMPEG_THREADS).await.unwrap_or(None);
-        let (preset, crf) = settings::ffmpeg_encode_params(&st.pool).await
-            .unwrap_or_else(|_| ("veryfast".into(), "22".into()));
-        let result = preparer::prepare_video_variant(
-            &st.config.ffmpeg_path,
-            &source,
-            &tmp,
-            &probe,
-            height,
-            &preset,
-            &crf,
-            threads,
-            Some(&ctl2),
-            progress_cb,
-        )
-        .await;
-
-        if control.cancelled() {
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
-            state_cancelled(&st, job_id).await;
-            st.task_processes.finish(TaskKind::Variant, job_id);
-            drop(slot);
-            return;
-        }
-
-        match result {
-            Ok(()) => {
-                let _ = tokio::fs::remove_dir_all(&target).await;
-                match tokio::fs::rename(&tmp, &target).await {
-                    Ok(()) => {
-                        let width = if src_w > 0 && src_h > 0 {
-                            ((src_w as u64 * height as u64) / src_h as u64 / 2 * 2) as u32
-                        } else {
-                            0
-                        };
-                        let bandwidth = estimate_bandwidth(height);
-                        let _ = sqlx::query(
-                            "INSERT INTO prepared_variants (media_type, media_id, dir, label, height, width, bandwidth)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        )
-                        .bind(st_media_type(&st, job_id).await)
-                        .bind(st_media_id(&st, job_id).await)
-                        .bind(format!("video_{height}p"))
-                        .bind(format!("{height}p"))
-                        .bind(height as i64)
-                        .bind(width as i64)
-                        .bind(bandwidth as i64)
-                        .execute(&st.pool)
-                        .await;
-                        let _ = rebuild_master(&st, job_id).await;
-                        let _ = sqlx::query(
-                            "UPDATE variant_jobs SET status='completed', phase='completed', progress=1, error=NULL, updated_at=datetime('now') WHERE id=?1",
-                        )
-                        .bind(job_id)
-                        .execute(&st.pool)
-                        .await;
-                    }
-                    Err(e) => {
-                        let _ = tokio::fs::remove_dir_all(&target).await;
-                        let _ = sqlx::query(
-                            "UPDATE variant_jobs SET status='failed', phase='failed', error=?1, updated_at=datetime('now') WHERE id=?2",
-                        )
-                        .bind(e.to_string())
-                        .bind(job_id)
-                        .execute(&st.pool)
-                        .await;
+            match result {
+                Ok(()) => {
+                    let _ = tokio::fs::remove_dir_all(&target).await;
+                    match tokio::fs::rename(&tmp, &target).await {
+                        Ok(()) => {
+                            let width = if src_w > 0 && src_h > 0 {
+                                ((src_w as u64 * height as u64) / src_h as u64 / 2 * 2) as u32
+                            } else {
+                                0
+                            };
+                            let bandwidth = estimate_bandwidth(height);
+                            let _ = sqlx::query(
+                                "INSERT INTO prepared_variants (media_type, media_id, dir, label, height, width, bandwidth)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            )
+                            .bind(st_media_type(&st, job_id).await)
+                            .bind(st_media_id(&st, job_id).await)
+                            .bind(format!("video_{height}p"))
+                            .bind(format!("{height}p"))
+                            .bind(height as i64)
+                            .bind(width as i64)
+                            .bind(bandwidth as i64)
+                            .execute(&st.pool)
+                            .await;
+                            let _ = rebuild_master(&st, job_id).await;
+                            let _ = sqlx::query(
+                                "UPDATE variant_jobs SET status='completed', phase='completed', progress=1, error=NULL, updated_at=datetime('now') WHERE id=?1",
+                            )
+                            .bind(job_id)
+                            .execute(&st.pool)
+                            .await;
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_dir_all(&target).await;
+                            let _ = sqlx::query(
+                                "UPDATE variant_jobs SET status='failed', phase='failed', error=?1, updated_at=datetime('now') WHERE id=?2",
+                            )
+                            .bind(e.to_string())
+                            .bind(job_id)
+                            .execute(&st.pool)
+                            .await;
+                        }
                     }
                 }
+                Err(e) => {
+                    let _ = tokio::fs::remove_dir_all(&tmp).await;
+                    let _ = sqlx::query(
+                        "UPDATE variant_jobs SET status='failed', phase='failed', error=?1, updated_at=datetime('now') WHERE id=?2",
+                    )
+                    .bind(e.to_string())
+                    .bind(job_id)
+                    .execute(&st.pool)
+                    .await;
+                }
             }
-            Err(e) => {
-                let _ = tokio::fs::remove_dir_all(&tmp).await;
-                let _ = sqlx::query(
-                    "UPDATE variant_jobs SET status='failed', phase='failed', error=?1, updated_at=datetime('now') WHERE id=?2",
-                )
-                .bind(e.to_string())
-                .bind(job_id)
-                .execute(&st.pool)
-                .await;
-            }
+            st.task_processes.finish(TaskKind::Variant, job_id);
+            drop(slot);
+        };
+        if let Err(panic) = std::panic::AssertUnwindSafe(body).catch_unwind().await {
+            tracing::error!(job = job_id, "variant task panicked: {}", crate::services::import_jobs::panic_message(panic));
+            // Only fail the row when it still claims to be alive: a cancel
+            // that raced the panic must keep its terminal state.
+            let _ = sqlx::query(
+                "UPDATE variant_jobs SET status='failed', phase='failed', error='variant task panicked', updated_at=datetime('now')
+                 WHERE id=?1 AND status IN ('queued','running','paused')",
+            )
+            .bind(job_id)
+            .execute(&st.pool)
+            .await;
+            st.task_processes.finish(TaskKind::Variant, job_id);
         }
-        st.task_processes.finish(TaskKind::Variant, job_id);
-        drop(slot);
     });
 
     Ok(job_id)

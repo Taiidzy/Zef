@@ -24,6 +24,12 @@ pub fn now_plus_seconds(secs: i64) -> String {
     (now + chrono::Duration::seconds(secs)).to_rfc3339()
 }
 
+/// `?,?,?` — placeholders for an `IN (…)` clause with `n` bound values.
+/// Keeps batched lookups to one round trip instead of one query per row.
+pub fn in_placeholders(n: usize) -> String {
+    (0..n).map(|_| "?").collect::<Vec<_>>().join(",")
+}
+
 /// Parse a `Cookie` header value into a map of name -> value.
 pub fn parse_cookies(header: Option<&str>) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();

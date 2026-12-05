@@ -1,12 +1,14 @@
 //! Watch progress routes: save/load progress, continue-watching feed, next episode.
 
 use crate::error::{ApiError, ApiResult};
+use crate::models::film::Film;
 use crate::models::watch::{SaveProgressRequest, WatchProgress, WatchProgressView};
 use crate::services::media;
 use crate::state::AppState;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub fn router() -> axum::Router<Arc<AppState>> {
@@ -45,41 +47,86 @@ async fn continue_watching(
     .fetch_all(&state.pool)
     .await?;
 
+    // Batch the lookups: one query per table instead of one per row (N+1).
+    let film_ids: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.0 == "film")
+        .map(|r| r.1.as_str())
+        .collect();
+    let ep_ids: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.0 == "episode")
+        .map(|r| r.1.as_str())
+        .collect();
+
+    let mut films: HashMap<String, Film> = HashMap::new();
+    if !film_ids.is_empty() {
+        let sql = format!(
+            "SELECT * FROM films WHERE id IN ({})",
+            crate::utils::in_placeholders(film_ids.len())
+        );
+        let mut query = sqlx::query_as::<_, Film>(sqlx::AssertSqlSafe(sql));
+        for id in &film_ids {
+            query = query.bind(*id);
+        }
+        for film in query.fetch_all(&state.pool).await? {
+            films.insert(film.id.clone(), film);
+        }
+    }
+
+    // (episode number, season number, series title, series poster path)
+    let mut episodes: HashMap<String, (i64, i64, String, Option<String>)> = HashMap::new();
+    if !ep_ids.is_empty() {
+        let sql = format!(
+            "SELECT e.id, e.number, s.number, r.title, r.poster_path
+             FROM episodes e
+             JOIN seasons s ON s.id = e.season_id
+             JOIN series r ON r.id = s.series_id
+             WHERE e.id IN ({})",
+            crate::utils::in_placeholders(ep_ids.len())
+        );
+        let mut query = sqlx::query_as::<_, (String, i64, i64, String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+        for id in &ep_ids {
+            query = query.bind(*id);
+        }
+        for row in query.fetch_all(&state.pool).await? {
+            episodes.insert(row.0, (row.1, row.2, row.3, row.4));
+        }
+    }
+
     let mut items = Vec::new();
     for (mtype, mid, pos, dur, _completed, last) in rows {
-        let (title, subtitle, poster) = match mtype.as_str() {
+        match mtype.as_str() {
             "film" => {
-                if let Some(f) = media::get_film(&state.pool, &mid).await? {
-                    (f.title, Some("Фильм".to_string()), f.poster_url)
-                } else {
-                    continue;
+                if let Some(f) = films.get(&mid) {
+                    items.push(ContinueItem {
+                        media_type: mtype,
+                        media_id: mid,
+                        title: f.title.clone(),
+                        subtitle: Some("Фильм".to_string()),
+                        poster_url: media::poster_url(&f.poster_path),
+                        position_seconds: pos,
+                        duration_seconds: dur,
+                        last_watched_at: last,
+                    });
                 }
             }
             "episode" => {
-                if let Some((e, season, series)) =
-                    media::get_episode_season_series(&state.pool, &mid).await?
-                {
-                    (
-                        format!("{} — S{:02}E{:02}", series.title, season.number, e.number),
-                        Some(series.title.clone()),
-                        media::poster_url(&series.poster_path),
-                    )
-                } else {
-                    continue;
+                if let Some((ep_no, season_no, series_title, poster)) = episodes.get(&mid) {
+                    items.push(ContinueItem {
+                        media_type: mtype,
+                        media_id: mid,
+                        title: format!("{series_title} — S{season_no:02}E{ep_no:02}"),
+                        subtitle: Some(series_title.clone()),
+                        poster_url: media::poster_url(poster),
+                        position_seconds: pos,
+                        duration_seconds: dur,
+                        last_watched_at: last,
+                    });
                 }
             }
-            _ => continue,
-        };
-        items.push(ContinueItem {
-            media_type: mtype,
-            media_id: mid,
-            title,
-            subtitle,
-            poster_url: poster,
-            position_seconds: pos,
-            duration_seconds: dur,
-            last_watched_at: last,
-        });
+            _ => {}
+        }
     }
 
     Ok(Json(items))

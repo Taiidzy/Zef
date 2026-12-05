@@ -2,7 +2,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::models::film::FilmView;
-use crate::services::media;
+use crate::services::{media, storage};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
@@ -82,8 +82,12 @@ async fn save_image(state: &AppState, data: Bytes, ctype: String) -> ApiResult<S
     let ext = poster_extension(Some(&ctype));
     let rel = format!("{}.{ext}", Uuid::new_v4());
     let posters_dir = state.data_dir.join("posters");
-    std::fs::create_dir_all(&posters_dir).ok();
-    std::fs::write(posters_dir.join(&rel), &data).map_err(ApiError::Io)?;
+    tokio::fs::create_dir_all(&posters_dir)
+        .await
+        .map_err(ApiError::Io)?;
+    tokio::fs::write(posters_dir.join(&rel), &data)
+        .await
+        .map_err(ApiError::Io)?;
     Ok(rel)
 }
 
@@ -115,7 +119,7 @@ async fn upload_poster(
 
     // Remove the previous poster file to avoid orphaned blobs.
     if let Some(old) = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.poster_path) {
-        let _ = std::fs::remove_file(state.data_dir.join(old));
+        storage::remove_owned_file(&state.data_dir, &old);
     }
 
     let rel = save_image(&state, data, ctype).await?;
@@ -156,7 +160,7 @@ async fn upload_backdrop(
     };
 
     if let Some(old) = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.backdrop_path) {
-        let _ = std::fs::remove_file(state.data_dir.join(old));
+        storage::remove_owned_file(&state.data_dir, &old);
     }
 
     let rel = save_image(&state, data, ctype).await?;
@@ -180,12 +184,10 @@ async fn delete_one(
     }
     let film = media::get_film_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
     if let Some(poster) = &film.poster_path {
-        let p = state.data_dir.join(poster);
-        let _ = std::fs::remove_file(p);
+        storage::remove_owned_file(&state.data_dir, poster);
     }
     if let Some(backdrop) = &film.backdrop_path {
-        let p = state.data_dir.join(backdrop);
-        let _ = std::fs::remove_file(p);
+        storage::remove_owned_file(&state.data_dir, backdrop);
     }
     // Remove the generated HLS package and its variant jobs too: they are not
     // FK-bound and would otherwise stay on disk after the film is deleted.
@@ -196,10 +198,7 @@ async fn delete_one(
     .fetch_all(&state.pool)
     .await?;
     for hls in &hls_paths {
-        let path = state.data_dir.join(hls);
-        if path.starts_with(&state.data_dir) {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-        }
+        storage::remove_owned_dir(&state.data_dir, hls).await;
     }
     sqlx::query("DELETE FROM prepared_media WHERE media_type = 'film' AND media_id = ?1")
         .bind(&id)
