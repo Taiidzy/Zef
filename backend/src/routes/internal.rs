@@ -17,7 +17,11 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route("/source/{media_type}/{media_id}", get(source).head(source))
+    Router::new()
+        .route("/source/{media_type}/{media_id}", get(source).head(source))
+        // Arbitrary file inside the data directory: the import pipeline sends
+        // the just-copied source to the transcoder before it is library media.
+        .route("/file/{*path}", get(file).head(file))
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,4 +54,43 @@ async fn source(
     }
     let path = streaming::resolve_source_path(&state, &media_type, &media_id).await?;
     streaming::file_response(&path, req).await
+}
+
+/// Serve an arbitrary file inside the data directory (import/variant source).
+///
+/// The path is untrusted: it is checked against the data directory with the
+/// same lexical guard as the library paths, so `..` segments and absolute
+/// paths are refused before any filesystem access. Both the raw and the
+/// percent-decoded form are tried, because `Path` extraction may hand back
+/// either depending on the axum version.
+async fn file(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    Query(query): Query<SourceQuery>,
+    req: Request<Body>,
+) -> ApiResult<Response> {
+    if !constant_time_eq(&state.config.transcoder.internal_token, &query.token) {
+        return Err(ApiError::Unauthorized);
+    }
+    let mut candidates = vec![path.clone()];
+    if let Ok(decoded) = percent_encoding::percent_decode_str(&path).decode_utf8()
+        && decoded != path
+    {
+        candidates.push(decoded.to_string());
+    }
+
+    let mut invalid = false;
+    for candidate in &candidates {
+        match crate::services::storage::owned_path(&state.data_dir, candidate) {
+            Some(full) if full.is_file() => {
+                return streaming::file_response(&full, req).await;
+            }
+            Some(_) => {}
+            None => invalid = true,
+        }
+    }
+    if invalid {
+        return Err(ApiError::bad_request("invalid file path"));
+    }
+    Err(ApiError::NotFound)
 }

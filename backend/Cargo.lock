@@ -2868,6 +2868,18 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zef-media",
+]
+
+[[package]]
+name = "zef-media"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -9,6 +9,12 @@
 //! GET  /jobs                            → list active sessions
 //! GET  /jobs/{id}                       → status
 //! POST /jobs/{id}/stop | DELETE /jobs/{id}
+//! POST /prep                            → start an import/variant job
+//! GET  /prep/{id}                       → prep status (progress, error)
+//! POST /prep/{id}/pause | /resume       → SIGSTOP / SIGCONT the encoder
+//! GET  /prep/{id}/files                 → manifest of the finished artifact
+//! GET  /prep/{id}/files/{path}          → download one file
+//! DELETE /prep/{id}                     → stop and drop the output
 //! GET  /hls/{id}/master.m3u8            → master playlist
 //! GET  /hls/{id}/video/index.m3u8       → VOD playlist (one EXTINF per 6 s)
 //! GET  /hls/{id}/video/seg_00042.ts     → encoded on first request, cached
@@ -23,6 +29,7 @@
 
 mod config;
 mod job;
+mod prep;
 mod routes;
 
 use config::Config;
@@ -35,6 +42,8 @@ use tokio::sync::{RwLock, Semaphore};
 pub struct AppState {
     pub cfg: Config,
     pub jobs: RwLock<HashMap<String, Arc<Job>>>,
+    /// Import/variant preparation jobs and their on-disk artifacts.
+    pub prep_jobs: RwLock<HashMap<String, Arc<prep::PrepJob>>>,
     pub job_slots: Arc<Semaphore>,
     pub encode_slots: Arc<Semaphore>,
     pub started: Instant,
@@ -69,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         job_slots: Arc::new(Semaphore::new(cfg.max_jobs)),
         encode_slots: Arc::new(Semaphore::new(cfg.max_encodes)),
         jobs: RwLock::new(HashMap::new()),
+        prep_jobs: RwLock::new(HashMap::new()),
         started: Instant::now(),
         ffmpeg_ok,
         cfg,
@@ -120,16 +130,20 @@ async fn reaper(state: Arc<AppState>) {
             }
         }
         if expired.is_empty() {
+            prep::reap(&state).await;
             continue;
         }
-        let mut jobs = state.jobs.write().await;
-        for (id, job) in expired {
-            if jobs.remove(&id).is_some() {
-                job.stop();
-                job::remove_job_dir(&job.dir);
-                tracing::info!(job = %id, "session reaped after idle timeout");
+        {
+            let mut jobs = state.jobs.write().await;
+            for (id, job) in expired {
+                if jobs.remove(&id).is_some() {
+                    job.stop();
+                    job::remove_job_dir(&job.dir);
+                    tracing::info!(job = %id, "session reaped after idle timeout");
+                }
             }
         }
+        prep::reap(&state).await;
     }
 }
 
@@ -161,4 +175,5 @@ async fn shutdown_signal(state: Arc<AppState>) {
         job.stop();
         job::remove_job_dir(&job.dir);
     }
+    prep::shutdown(&state).await;
 }

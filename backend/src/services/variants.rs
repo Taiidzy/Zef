@@ -10,7 +10,6 @@
 use crate::error::{ApiError, ApiResult};
 use crate::services::ffprobe;
 use crate::services::import_jobs::{TaskControl, TaskKind};
-use crate::services::media::preparer;
 use crate::services::settings;
 use crate::services::streaming;
 use crate::state::AppState;
@@ -345,8 +344,15 @@ pub async fn start_conversion(
             let threads = settings::get_i64(&st.pool, settings::KEY_FFMPEG_THREADS).await.unwrap_or(None);
             let (preset, crf) = settings::ffmpeg_encode_params(&st.pool).await
                 .unwrap_or_else(|_| ("veryfast".into(), "22".into()));
-            let result = preparer::prepare_video_variant(
-                &st.config.ffmpeg_path,
+            // `transcode=true` sends the rendition to the external service.
+            let prep_cfg = crate::services::prep::PrepConfig {
+                ffprobe: &st.config.ffprobe_path,
+                ffmpeg: &st.config.ffmpeg_path,
+                transcoder: st.config.transcoder.enabled.then_some(&st.transcoder),
+            };
+            let result = crate::services::prep::prepare_variant(
+                &prep_cfg,
+                &st.data_dir,
                 &source,
                 &tmp,
                 &probe,

@@ -164,8 +164,7 @@ static RE_WEAK_STEM: LazyLock<regex::Regex> =
 pub async fn import_download(
     pool: &SqlitePool,
     data_dir: &Path,
-    ffprobe_path: &str,
-    ffmpeg_path: &str,
+    prep_cfg: &crate::services::prep::PrepConfig<'_>,
     download_id: i64,
     force: Option<ForceKind>,
     title_override: Option<String>,
@@ -208,7 +207,7 @@ pub async fn import_download(
         h.report(&ProgressUpdate { phase: "validating".into(), total, done: 0, current: None, kind: kind.clone() })
             .await;
     }
-    validate_video_files(ffprobe_path, video_files, progress, kind.clone()).await?;
+    validate_video_files(prep_cfg.ffprobe, video_files, progress, kind.clone()).await?;
 
     if let Some(h) = progress {
         h.report(&ProgressUpdate { phase: "importing".into(), total, done: 0, current: None, kind: kind.clone() })
@@ -216,9 +215,9 @@ pub async fn import_download(
     }
 
     let outcome = if is_series {
-        import_as_series(pool, data_dir, ffprobe_path, ffmpeg_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
+        import_as_series(pool, data_dir, prep_cfg, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     } else {
-        import_as_films(pool, data_dir, ffprobe_path, ffmpeg_path, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
+        import_as_films(pool, data_dir, prep_cfg, video_files, root, torrent_name, title_override.as_deref(), description_override.as_deref(), force_copy, progress).await?
     };
 
     let state = if outcome.films_imported + outcome.series_imported > 0 {
@@ -865,8 +864,7 @@ async fn link_or_copy(src: &Path, dst: &Path, force_copy: bool) -> bool {
 async fn import_as_films(
     pool: &SqlitePool,
     data_dir: &Path,
-    ffprobe_path: &str,
-    ffmpeg_path: &str,
+    prep_cfg: &crate::services::prep::PrepConfig<'_>,
     files: &[PathBuf],
     root: &Path,
     torrent_name: &str,
@@ -883,7 +881,7 @@ async fn import_as_films(
     for f in files {
         let src_ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mkv").to_lowercase();
         let uuid = Uuid::new_v4().to_string();
-        let probe = ffprobe::probe(ffprobe_path, f).await.ok();
+        let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
         let dest = films_dir.join(format!("{uuid}.{src_ext}"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         if !link_or_copy(f, &dest, force_copy).await {
@@ -896,7 +894,7 @@ async fn import_as_films(
         let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
         let h = progress.cloned(); let name = label.clone(); let kind = Some("film".to_string());
         let control = progress.and_then(|h| h.control.clone());
-        crate::services::media::preparer::prepare_hls(ffmpeg_path, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+        crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
             let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
         }).await?;
         if let Some(h) = progress {
@@ -951,8 +949,7 @@ async fn import_as_films(
 async fn import_as_series(
     pool: &SqlitePool,
     data_dir: &Path,
-    ffprobe_path: &str,
-    ffmpeg_path: &str,
+    prep_cfg: &crate::services::prep::PrepConfig<'_>,
     files: &[PathBuf],
     root: &Path,
     torrent_name: &str,
@@ -1033,7 +1030,7 @@ async fn import_as_series(
         let episode_id = Uuid::new_v4().to_string();
         let season_dir = series_dir.join(format!("Season {:02}", season_no));
         std::fs::create_dir_all(&season_dir).ok();
-        let probe = ffprobe::probe(ffprobe_path, f).await.ok();
+        let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
         let dest = season_dir.join(format!("{episode_id}.{src_ext}"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
 
@@ -1047,7 +1044,7 @@ async fn import_as_series(
         let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
         let h = progress.cloned(); let name = label.clone(); let kind = Some("series".to_string()); let series_total = files.len();
         let control = progress.and_then(|h| h.control.clone());
-        crate::services::media::preparer::prepare_hls(ffmpeg_path, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+        crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
             let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total: series_total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
         }).await?;
         if let Some(h) = progress {
@@ -1080,7 +1077,7 @@ async fn import_as_series(
         // generates on page open. Failure must not fail the import.
         let poster_name = format!("episode-{episode_id}");
         let poster_path = match crate::services::posters::generate_episode_poster(
-            ffmpeg_path,
+            prep_cfg.ffmpeg,
             &dest,
             &data_dir.join("posters"),
             &poster_name,
@@ -1124,6 +1121,15 @@ mod tests {
     use super::*;
 
     // ---- helpers ----------------------------------------------------------
+
+    /// Local preparation: system FFprobe/FFmpeg, no external transcoder.
+    fn local_prep() -> crate::services::prep::PrepConfig<'static> {
+        crate::services::prep::PrepConfig {
+            ffprobe: "ffprobe",
+            ffmpeg: "ffmpeg",
+            transcoder: None,
+        }
+    }
 
     struct TempDir(PathBuf);
 
@@ -1624,7 +1630,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        let outcome = import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 1);
@@ -1680,7 +1686,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Movie.Pack.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        let outcome = import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 2);
@@ -1717,7 +1723,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Show.Name.S01.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        let outcome = import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.films_imported, 0);
@@ -1776,7 +1782,7 @@ mod tests {
         let pool = test_pool().await;
         let id = insert_download(&pool, "Show.Name.S01.1080p", &dl_dir, &root).await;
 
-        let outcome = import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        let outcome = import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
         assert_eq!(outcome.series_imported, 2);
@@ -1806,8 +1812,7 @@ mod tests {
         let outcome = import_download(
             &pool,
             &data_dir,
-            "ffprobe",
-            "ffmpeg",
+            &local_prep(),
             id,
             None,
             None,
@@ -1847,7 +1852,7 @@ mod tests {
         set_cleanup_days(&pool, 2).await;
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file, 1).await;
 
-        import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
 
@@ -1894,7 +1899,7 @@ mod tests {
         // Added directly in qBittorrent: never scheduled for removal.
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mp4", &dl_dir, &file, 0).await;
 
-        import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("import");
 
@@ -1932,7 +1937,7 @@ mod tests {
         set_cleanup_days(&pool, 2).await;
         let id = insert_download_as(&pool, "Wrath.of.Man.2021.MVO.mkv", &dl_dir, &file, 1).await;
 
-        import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("first import");
         let (after,): (Option<String>,) =
@@ -1945,7 +1950,7 @@ mod tests {
 
         // Admin disables retention and re-imports → the schedule is dropped.
         set_cleanup_days(&pool, 0).await;
-        import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, None)
+        import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
             .await
             .expect("second import");
         let (after,): (Option<String>,) =
@@ -1986,7 +1991,7 @@ mod tests {
         let job_id = job.last_insert_rowid();
         let handle = ProgressHandle { pool: pool.clone(), job_id, events: None, control: None };
 
-        import_download(&pool, &data_dir, "ffprobe", "ffmpeg", id, None, None, None, Some(&handle))
+        import_download(&pool, &data_dir, &local_prep(), id, None, None, None, Some(&handle))
             .await
             .expect("import");
 

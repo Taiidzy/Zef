@@ -9,5 +9,6 @@ pub mod variants;
 pub mod media;
 pub mod streaming;
 pub mod transcoder;
+pub mod prep;
 pub mod posters;
 pub mod poster_batch;

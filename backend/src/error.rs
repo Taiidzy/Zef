@@ -41,6 +41,18 @@ impl ApiError {
     }
 }
 
+impl From<zef_media::MediaError> for ApiError {
+    fn from(e: zef_media::MediaError) -> Self {
+        match e {
+            // Same shape as the local pipeline's own cancel error, so the
+            // job runner treats local and remote cancellations alike.
+            zef_media::MediaError::Cancelled => Self::bad_request("Task cancelled"),
+            zef_media::MediaError::External(m) => Self::External(m),
+            zef_media::MediaError::Io(io) => Self::Io(io),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {

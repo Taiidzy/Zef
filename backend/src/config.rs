@@ -133,6 +133,44 @@ impl TranscoderConfig {
         )
     }
 
+    /// URL the transcoder uses to pull an arbitrary file *inside* the data
+    /// directory — the import source (a just-copied download file) and the
+    /// variant source both need this: neither is library media yet.
+    ///
+    /// Returns `None` for anything that is not a plain relative path, so a
+    /// malformed path can never become a request for a file outside `data/`.
+    pub fn internal_file_url(&self, rel: &std::path::Path) -> Option<String> {
+        use percent_encoding::utf8_percent_encode;
+        // Keep separators readable; everything else (spaces, unicode, `?`,
+        // `#`) is percent-encoded.
+        const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'.')
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'~');
+        let mut encoded = String::new();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(seg) => {
+                    if !encoded.is_empty() {
+                        encoded.push('/');
+                    }
+                    encoded.push_str(&utf8_percent_encode(&seg.to_string_lossy(), SEGMENT).to_string());
+                }
+                _ => return None,
+            }
+        }
+        if encoded.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}/api/internal/file/{}?token={}",
+            self.internal_base_url.trim_end_matches('/'),
+            encoded,
+            utf8_percent_encode(&self.internal_token, SEGMENT),
+        ))
+    }
+
     /// In remote mode the transcoder cannot reach `127.0.0.1`; fail loudly
     /// instead of silently starting a job that can never read the file.
     pub fn validate_for_mode(&self) -> Result<(), String> {
@@ -361,5 +399,32 @@ mod tests {
             url,
             "http://192.168.0.50:4040/api/internal/source/film/abc?token=cap"
         );
+    }
+
+    #[test]
+    fn file_url_encodes_segments_and_keeps_the_token() {
+        let cfg = remote("192.168.0.100");
+        assert_eq!(
+            cfg.internal_file_url(std::path::Path::new("films/abc.mp4")).as_deref(),
+            Some("http://192.168.0.50:4040/api/internal/file/films/abc.mp4?token=cap")
+        );
+        // Spaces and unicode must survive the round trip through the URL.
+        assert_eq!(
+            cfg.internal_file_url(std::path::Path::new("films/my film-2.mp4")).as_deref(),
+            Some("http://192.168.0.50:4040/api/internal/file/films/my%20film-2.mp4?token=cap")
+        );
+        assert_eq!(
+            cfg.internal_file_url(std::path::Path::new("фильм/сезон 1/x.mkv")).as_deref(),
+            Some("http://192.168.0.50:4040/api/internal/file/%D1%84%D0%B8%D0%BB%D1%8C%D0%BC/%D1%81%D0%B5%D0%B7%D0%BE%D0%BD%201/x.mkv?token=cap")
+        );
+    }
+
+    #[test]
+    fn file_url_refuses_paths_outside_the_data_dir() {
+        let cfg = remote("192.168.0.100");
+        assert_eq!(cfg.internal_file_url(std::path::Path::new("")), None);
+        assert_eq!(cfg.internal_file_url(std::path::Path::new("/etc/passwd")), None);
+        assert_eq!(cfg.internal_file_url(std::path::Path::new("films/../../etc/passwd")), None);
+        assert_eq!(cfg.internal_file_url(std::path::Path::new(".")), None);
     }
 }

@@ -54,6 +54,42 @@ struct CreateJobPayload<'a> {
     frame_rate: Option<f64>,
 }
 
+/// Wire types for preparation jobs: an import-time HLS package or a
+/// lower-resolution rendition, produced by the service and downloaded back.
+#[derive(Debug, Serialize)]
+pub struct PrepCreateRequest<'a> {
+    pub id: &'a str,
+    /// `package` | `variant`.
+    pub kind: &'static str,
+    pub source_url: &'a str,
+    pub probe: &'a MediaProbe,
+    pub max_height: u32,
+    pub height: u32,
+    pub preset: &'a str,
+    pub crf: &'a str,
+    pub threads: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrepStatus {
+    #[allow(dead_code)]
+    pub id: String,
+    /// `queued` | `running` | `completed` | `failed` | `stopped`.
+    pub state: String,
+    #[allow(dead_code)]
+    pub phase: String,
+    /// 0.0 ..= 1.0.
+    pub progress: f64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrepFile {
+    pub path: String,
+    #[allow(dead_code)]
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 struct HealthCache {
     checked: Option<Instant>,
@@ -82,6 +118,12 @@ pub enum TranscodeError {
     Unavailable(String),
     Capacity(String),
     Rejected(String),
+}
+
+impl std::fmt::Display for TranscodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.reason())
+    }
 }
 
 impl TranscodeError {
@@ -539,6 +581,156 @@ impl Transcoder {
             .map_err(|e| TranscodeError::Unavailable(format!("stream body: {e}")))?
             .to_vec();
         Ok((status, ctype, bytes))
+    }
+
+    // -----------------------------------------------------------------------
+    // Preparation jobs (import packages and quality variants)
+    // -----------------------------------------------------------------------
+
+    /// Translate a non-success response into the shared error vocabulary.
+    fn prep_error(status: reqwest::StatusCode, body: &serde_json::Value) -> TranscodeError {
+        let message = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error")
+            .to_string();
+        match status.as_u16() {
+            429 => TranscodeError::Capacity(message),
+            502 | 503 | 504 => TranscodeError::Unavailable(message),
+            _ => TranscodeError::Rejected(message),
+        }
+    }
+
+    /// Start a preparation job; the returned status is the initial state.
+    pub async fn prep_create(
+        &self,
+        req: &PrepCreateRequest<'_>,
+    ) -> Result<PrepStatus, TranscodeError> {
+        let base = self
+            .config
+            .base_url()
+            .map_err(TranscodeError::Misconfigured)?;
+        let resp = self
+            .auth(self.client.post(format!("{base}/prep")))
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| TranscodeError::Unavailable(format!("prep create: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(Self::prep_error(status, &body));
+        }
+        serde_json::from_value(body)
+            .map_err(|e| TranscodeError::Unavailable(format!("prep status parse: {e}")))
+    }
+
+    pub async fn prep_status(&self, id: &str) -> Result<PrepStatus, TranscodeError> {
+        let base = self
+            .config
+            .base_url()
+            .map_err(TranscodeError::Misconfigured)?;
+        let resp = self
+            .auth(self.client.get(format!("{base}/prep/{id}")))
+            .send()
+            .await
+            .map_err(|e| TranscodeError::Unavailable(format!("prep status: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(Self::prep_error(status, &body));
+        }
+        serde_json::from_value(body)
+            .map_err(|e| TranscodeError::Unavailable(format!("prep status parse: {e}")))
+    }
+
+    /// Manifest of a finished artifact.
+    pub async fn prep_files(&self, id: &str) -> Result<Vec<PrepFile>, TranscodeError> {
+        let base = self
+            .config
+            .base_url()
+            .map_err(TranscodeError::Misconfigured)?;
+        let resp = self
+            .auth(self.client.get(format!("{base}/prep/{id}/files")))
+            .send()
+            .await
+            .map_err(|e| TranscodeError::Unavailable(format!("prep manifest: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(Self::prep_error(status, &body));
+        }
+        body.get("files")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .ok_or_else(|| TranscodeError::Unavailable("prep manifest parse".into()))
+    }
+
+    /// Download one file of a finished artifact.
+    pub async fn prep_file(&self, id: &str, path: &str) -> Result<Vec<u8>, TranscodeError> {
+        let base = self
+            .config
+            .base_url()
+            .map_err(TranscodeError::Misconfigured)?;
+        // Same character set as the backend's file URL builder: separators
+        // stay readable, everything else is percent-encoded.
+        const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'.')
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'~');
+        let encoded: String = path
+            .split('/')
+            .map(|seg| percent_encoding::utf8_percent_encode(seg, SEGMENT).to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let resp = self
+            .auth(self.client.get(format!("{base}/prep/{id}/files/{encoded}")))
+            .send()
+            .await
+            .map_err(|e| TranscodeError::Unavailable(format!("prep download: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            return Err(Self::prep_error(status, &body));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| TranscodeError::Unavailable(format!("prep download body: {e}")))
+    }
+
+    /// Pause/resume the remote encoder (SIGSTOP/SIGCONT on its FFmpeg).
+    pub async fn prep_set_paused(&self, id: &str, paused: bool) -> Result<(), TranscodeError> {
+        let base = self
+            .config
+            .base_url()
+            .map_err(TranscodeError::Misconfigured)?;
+        let action = if paused { "pause" } else { "resume" };
+        let resp = self
+            .auth(self.client.post(format!("{base}/prep/{id}/{action}")))
+            .send()
+            .await
+            .map_err(|e| TranscodeError::Unavailable(format!("prep {action}: {e}")))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status();
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            Err(Self::prep_error(status, &body))
+        }
+    }
+
+    /// Stop the job (if still running) and drop its output directory.
+    pub async fn prep_delete(&self, id: &str) -> Result<(), TranscodeError> {
+        let Ok(base) = self.config.base_url() else {
+            return Ok(());
+        };
+        let _ = self
+            .auth(self.client.delete(format!("{base}/prep/{id}")))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await;
+        Ok(())
     }
 
     /// Stop sessions that nobody requested media for. FFmpeg then exits and

@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use crate::job::{CreateJob, JobError};
+use crate::prep::{self, CreatePrep};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
@@ -17,6 +18,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/jobs/{id}", get(job_status).delete(stop_job))
         .route("/jobs/{id}/stop", post(stop_job))
         .route("/hls/{id}/{*rest}", get(serve_media))
+        .route("/prep", get(list_prep).post(create_prep))
+        .route("/prep/{id}", get(prep_status).delete(prep_delete))
+        .route("/prep/{id}/pause", post(prep_pause))
+        .route("/prep/{id}/resume", post(prep_resume))
+        .route("/prep/{id}/files", get(prep_files))
+        .route("/prep/{id}/files/{*path}", get(prep_file))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_token,
@@ -30,7 +37,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn valid_job_id(id: &str) -> bool {
+pub fn valid_job_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id
@@ -90,6 +97,7 @@ async fn require_token(State(st): State<Arc<AppState>>, req: Request, next: Next
 
 async fn healthz(State(st): State<Arc<AppState>>) -> Response {
     let jobs = st.jobs.read().await.len();
+    let prep_jobs = st.prep_jobs.read().await.len();
     let active_encodes = st
         .cfg
         .max_encodes
@@ -101,6 +109,7 @@ async fn healthz(State(st): State<Arc<AppState>>) -> Response {
         "ffmpeg": st.ffmpeg_ok,
         "active_jobs": jobs,
         "max_jobs": st.cfg.max_jobs,
+        "active_prep": prep_jobs,
         "active_encodes": active_encodes,
         "max_encodes": st.cfg.max_encodes,
         "uptime_seconds": st.started.elapsed().as_secs(),
@@ -251,5 +260,97 @@ async fn serve_media(
             resp
         }
         Err(resp) => resp,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preparation jobs (import packages and quality variants)
+// ---------------------------------------------------------------------------
+
+async fn list_prep(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let jobs = st.prep_jobs.read().await;
+    let list: Vec<serde_json::Value> = jobs.values().map(|j| serde_json::to_value(j.status()).unwrap_or_default()).collect();
+    Json(json!({ "jobs": list }))
+}
+
+async fn create_prep(State(st): State<Arc<AppState>>, Json(req): Json<CreatePrep>) -> Response {
+    match prep::create(&st, req).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job.status())).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+async fn prep_status(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match prep::get(&st, &id).await {
+        Some(job) => Json(job.status()).into_response(),
+        None => error(StatusCode::NOT_FOUND, "unknown prep job"),
+    }
+}
+
+async fn prep_pause(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match prep::get(&st, &id).await {
+        Some(job) => {
+            prep::pause(&job);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "unknown prep job"),
+    }
+}
+
+async fn prep_resume(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match prep::get(&st, &id).await {
+        Some(job) => {
+            prep::resume(&job);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "unknown prep job"),
+    }
+}
+
+async fn prep_delete(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if prep::delete(&st, &id).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        error(StatusCode::NOT_FOUND, "unknown prep job")
+    }
+}
+
+/// Manifest of a finished artifact. Refused before completion so a partial
+/// directory can never be mistaken for a package.
+async fn prep_files(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(job) = prep::get(&st, &id).await else {
+        return error(StatusCode::NOT_FOUND, "unknown prep job");
+    };
+    if job.status().state != "completed" {
+        return error(StatusCode::CONFLICT, "prep job is not completed");
+    }
+    let files = prep::list_files(&job).await;
+    Json(json!({ "files": files })).into_response()
+}
+
+async fn prep_file(
+    State(st): State<Arc<AppState>>,
+    Path((id, rest)): Path<(String, String)>,
+) -> Response {
+    let Some(job) = prep::get(&st, &id).await else {
+        return error(StatusCode::NOT_FOUND, "unknown prep job");
+    };
+    let Some(path) = prep::resolve_file(&job.dir, &rest) else {
+        return error(StatusCode::BAD_REQUEST, "invalid file path");
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let ctype = prep::content_type(&path);
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(ctype)
+                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+            );
+            headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            resp
+        }
+        Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
     }
 }

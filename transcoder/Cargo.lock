@@ -688,16 +688,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "zef-media"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "zef-transcoder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zef-media",
 ]
 
 [[package]]

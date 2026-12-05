@@ -3,12 +3,17 @@
 FROM rust:1 AS builder
 WORKDIR /app
 
-COPY transcoder/Cargo.toml transcoder/Cargo.lock ./
-COPY transcoder/src ./src
+# The service shares the probe + HLS pipeline with the backend through the
+# path dependency `../crates/zef-media`, so the repository layout is kept:
+# the package in /app/transcoder, the shared crate in /app/crates/zef-media.
+COPY transcoder/Cargo.toml transcoder/Cargo.lock ./transcoder/
+COPY crates/zef-media ./crates/zef-media
+COPY transcoder/src ./transcoder/src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/target,sharing=locked \
-    cargo build --release --locked --bin zef-transcoder \
+    --mount=type=cache,target=/app/transcoder/target,sharing=locked \
+    cd transcoder \
+    && cargo build --release --locked --bin zef-transcoder \
     && install -m0755 target/release/zef-transcoder /tmp/zef-transcoder
 
 # ---- Stage 2: runtime with FFmpeg ----

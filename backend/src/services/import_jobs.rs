@@ -82,6 +82,7 @@ impl TaskProcesses {
 
 impl TaskControl {
     pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+    pub fn paused(&self) -> bool { self.paused.load(Ordering::Acquire) }
     pub async fn wait_ready(&self) -> ApiResult<()> {
         while self.paused.load(Ordering::Acquire) {
             self.changed.notified().await;
@@ -121,6 +122,27 @@ impl TaskControl {
     }
     #[cfg(not(unix))]
     fn signal(&self, _signal: libc::c_int) -> ApiResult<()> { Ok(()) }
+}
+
+/// Expose the import/variant task control to the shared HLS preparation
+/// pipeline (`zef-media`), which both this process and the external
+/// transcoder service compile against.
+impl zef_media::prep::PrepControl for TaskControl {
+    fn wait_ready(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), zef_media::MediaError>> + Send + '_>>
+    {
+        Box::pin(async move { TaskControl::wait_ready(self).await.map_err(|_| zef_media::MediaError::Cancelled) })
+    }
+    fn cancelled(&self) -> bool {
+        TaskControl::cancelled(self)
+    }
+    fn attach(&self, pid: u32) {
+        TaskControl::attach(self, pid)
+    }
+    fn detach(&self) {
+        TaskControl::detach(self)
+    }
 }
 
 // Import preparation is intentionally conservative on small servers. A
@@ -234,11 +256,17 @@ pub async fn start_import(
                 .bind(job_id).execute(&st.pool).await;
             emit(&st.pool, &st.task_events, job_id).await;
             let handle = ProgressHandle { pool: st.pool.clone(), job_id, events: Some(st.task_events.clone()), control: Some(control.clone()) };
+            // `transcode=true` sends preparation to the external service;
+            // `None` keeps FFmpeg in this process.
+            let prep_cfg = crate::services::prep::PrepConfig {
+                ffprobe: &st.config.ffprobe_path,
+                ffmpeg: &st.config.ffmpeg_path,
+                transcoder: st.config.transcoder.enabled.then_some(&st.transcoder),
+            };
             let result = importer::import_download(
                 &st.pool,
                 &st.data_dir,
-                &st.config.ffprobe_path,
-                &st.config.ffmpeg_path,
+                &prep_cfg,
                 download_id,
                 force,
                 title,
