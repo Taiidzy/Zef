@@ -139,10 +139,18 @@ const MAX_PARENT_DEPTH: usize = 3;
 /// Guard against pathological symlink/directory trees.
 const MAX_SCAN_DEPTH: usize = 12;
 
-static RE_SXE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bS(\d{1,2})[ ._-]*E(\d{1,3})\b").unwrap());
-static RE_NXN: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\b(\d{1,2})x(\d{1,2})\b").unwrap());
+static RE_SXE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // S01E02, plus multi-episode spans: "S01E01E02", "S01E01-E02",
+    // "S01E01 E02". A title or a resolution after the number never
+    // continues the span (the optional group fails its word boundary).
+    regex::Regex::new(r"(?i)\bS(\d{1,2})[ ._-]*E(\d{1,3})(?:[ ._-]*E?[ ._-]*(\d{1,3}))?\b")
+        .unwrap()
+});
+static RE_NXN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // 1x02 and its multi-episode form 1x01x02 / 1x01-02. Never matches a
+    // resolution: 1920x1080 has four digits and no word boundary before x.
+    regex::Regex::new(r"(?i)\b(\d{1,2})x(\d{1,3})(?:[ ._-]*x?[ ._-]*(\d{1,3}))?\b").unwrap()
+});
 static RE_SEASON_WORD: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b(?:season|сезон\w*)[ ._-]*(\d{1,2})\b").unwrap()
 });
@@ -151,12 +159,33 @@ static RE_S_DIR: LazyLock<regex::Regex> =
 static RE_PLAIN_SEASON_DIR: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\d{1,2}$").unwrap());
 static RE_EPISODE_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(?:episode|ep|e|серия|эпизод)[ ._-]*(\d{1,3})\b").unwrap()
+    // "E02", "Episode 2", "Серия 2", plus a second number for
+    // "E01E02" / "E01-E02" style multi-episode names.
+    regex::Regex::new(r"(?i)\b(?:episode|ep|e|серия|эпизод)[ ._-]*(\d{1,3})(?:[ ._-]*E?[ ._-]*(\d{1,3}))?\b")
+        .unwrap()
 });
+/// CJK episode markers: `第02話`, `第02话`, `第2集`, spans `第01-02話`.
+static RE_CJK_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"第\s*(\d{1,3})\s*(?:[-–~]\s*(\d{1,3})\s*)?[話话集]").unwrap()
+});
+/// CJK season folders: `第2季`, `第2部`.
+static RE_CJK_SEASON: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"第\s*(\d{1,2})\s*[季部]").unwrap());
 static RE_NUM_LEADING: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(\d{1,3})\b").unwrap());
 static RE_NUM_TRAILING: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[ ._-](\d{1,3})$").unwrap());
+/// Dash-delimited episode numbers in the file name itself, used only when
+/// no season folder says otherwise: "Show - 02", "02 - Show",
+/// "Show - 02 - Title". The leading form is capped at 99 so movie titles
+/// like "300 - Rise of an Empire" stay films.
+static RE_DASH_EP_TRAILING: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[\s._])-[\s._]*(\d{1,3})$").unwrap());
+static RE_DASH_EP_LEADING: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)^(\d{1,3})[\s._]*-[\s._]*\S").unwrap());
+static RE_DASH_EP_MIDDLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)[\s._]-[\s._]*(\d{1,3})[\s._]+-[\s._]+\S").unwrap()
+});
 static RE_WEAK_STEM: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)^(?:cd|disc|dvd|part|pt)[ ._-]*\d{1,2}$").unwrap());
 
@@ -287,7 +316,7 @@ pub async fn preview_download(
         suggested_title,
         files: files.into_iter().map(|path| {
             let found = parse_episode(&path);
-            PreviewFile { path: path.display().to_string(), season: found.map(|v| v.0), episode: found.map(|v| v.1) }
+            PreviewFile { path: path.display().to_string(), season: found.map(|v| v.season), episode: found.map(|v| v.first) }
         }).collect(),
     })
 }
@@ -568,47 +597,94 @@ fn is_video(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A parsed episode reference: season number plus the inclusive range of
+/// episodes one file covers (`S01E01E02` spans E01..=E02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpisodeRef {
+    season: i64,
+    first: i64,
+    last: i64,
+}
+
 /// Season/episode of a file from its own name or its parent folders.
 ///
 /// Recognises `S01E02` (also `S01.E02`, `S01 E02`), `1x02`, an episode token
-/// (`E02`, `Ep2`, `Episode 2`, `Серия 2`) and bare episode numbers inside a
-/// season folder (`Season 1/01.mkv`). Returns `None` for plain movies, so
-/// resolution-only patterns like `1920x1080` or a `2021` folder never count
-/// as an episode.
-fn parse_episode(p: &Path) -> Option<(i64, i64)> {
+/// (`E02`, `Ep2`, `Episode 2`, `Серия 2`), the CJK marker `第02話`, bare
+/// episode numbers inside a season folder (`Season 1/01.mkv`) and, without a
+/// season folder, a dash-delimited number (`Show - 02.mkv` → season 1).
+/// Multi-episode names (`S01E01E02`, `E01-E02`, `第01-02話`) yield the whole
+/// range. Returns `None` for plain movies, so resolution-only patterns like
+/// `1920x1080` or a `2021` folder never count as an episode.
+fn parse_episode(p: &Path) -> Option<EpisodeRef> {
     let name = p.file_name()?.to_string_lossy().to_string();
     let stem = p.file_stem()?.to_string_lossy().to_string();
+    // Season from the parent folders: "Season 1", "S01", "Сезон 1", "1", "第2季".
+    let dir_season = season_from_dirs(p);
 
-    // 1. S01E02 / S01.E02 / S01 E02
+    // 1. S01E02 / S01.E02 / S01 E02 (+ multi-episode continuation)
     if let Some(c) = RE_SXE.captures(&name) {
         let season: i64 = c[1].parse().ok()?;
-        let episode: i64 = c[2].parse().ok()?;
-        if (1..=99).contains(&season) && (1..=999).contains(&episode) {
-            return Some((season, episode));
+        let first: i64 = c[2].parse().ok()?;
+        if (1..=99).contains(&season) && (1..=999).contains(&first) {
+            return Some(span(&c, 3, season, first));
         }
     }
     // 2. 1x02 — never matches a resolution: those have four digits (1920x1080).
     if let Some(c) = RE_NXN.captures(&name) {
         let season: i64 = c[1].parse().ok()?;
-        let episode: i64 = c[2].parse().ok()?;
-        if (1..=99).contains(&season) && (1..=999).contains(&episode) {
-            return Some((season, episode));
+        let first: i64 = c[2].parse().ok()?;
+        if (1..=99).contains(&season) && (1..=999).contains(&first) {
+            return Some(span(&c, 3, season, first));
         }
     }
-    // 3. Season from the parent folders: "Season 1", "S01", "Сезон 1", "1".
-    let dir_season = season_from_dirs(p);
+    // 3. CJK episode marker in the file name: "第02話", season from folders.
+    if let Some(c) = RE_CJK_EPISODE.captures(&name) {
+        let first: i64 = c[1].parse().ok()?;
+        if (1..=999).contains(&first) {
+            return Some(span(&c, 2, dir_season.unwrap_or(1), first));
+        }
+    }
     // 4. Episode token in the file name, season inherited from the folder.
     if let Some(c) = RE_EPISODE_TOKEN.captures(&name) {
-        let episode: i64 = c[1].parse().ok()?;
-        if (1..=999).contains(&episode) {
-            return Some((dir_season.unwrap_or(1), episode));
+        let first: i64 = c[1].parse().ok()?;
+        if (1..=999).contains(&first) {
+            return Some(span(&c, 2, dir_season.unwrap_or(1), first));
         }
     }
     // 5. Bare episode number inside a season folder: "01.mkv", "Show - 01.mkv".
     if let (Some(season), Some(episode)) = (dir_season, number_from_stem(&stem)) {
-        return Some((season, episode));
+        return Some(EpisodeRef {
+            season,
+            first: episode,
+            last: episode,
+        });
+    }
+    // 6. No season folder, but the name is dash-delimited around a number:
+    // "Show - 02.mkv" is an episode of season 1, not a movie.
+    if let Some(episode) = dash_number_from_stem(&stem) {
+        return Some(EpisodeRef {
+            season: dir_season.unwrap_or(1),
+            first: episode,
+            last: episode,
+        });
     }
     None
+}
+
+/// First episode plus an optional continuation group (capture `cont` of the
+/// matched regex) forming an inclusive multi-episode range.
+fn span(c: &regex::Captures<'_>, cont: usize, season: i64, first: i64) -> EpisodeRef {
+    let last = c
+        .get(cont)
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .filter(|n| (1..=999).contains(n))
+        .map(|n| n.max(first))
+        .unwrap_or(first);
+    EpisodeRef {
+        season,
+        first,
+        last,
+    }
 }
 
 /// Nearest season folder above `p`, within [MAX_PARENT_DEPTH] levels.
@@ -629,7 +705,7 @@ fn season_from_dirs(p: &Path) -> Option<i64> {
 }
 
 fn season_from_name(name: &str) -> Option<i64> {
-    for re in [&*RE_SEASON_WORD, &*RE_S_DIR] {
+    for re in [&*RE_SEASON_WORD, &*RE_S_DIR, &*RE_CJK_SEASON] {
         if let Some(n) = re
             .captures(name)
             .and_then(|c| c[1].parse::<i64>().ok())
@@ -660,6 +736,33 @@ fn number_from_stem(stem: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// Episode number isolated by dashes from the rest of the title:
+/// "Show - 02", "02 - Show", "Show - 02 - Title". Unlike
+/// [`number_from_stem`] this works without a season folder, so a pack that
+/// ships `Show - 01.mkv` directly (no `Season N` directory) still imports
+/// as episodes. The leading form is capped at 99 to keep movie titles such
+/// as "300 - Rise of an Empire" out of the series path.
+fn dash_number_from_stem(stem: &str) -> Option<i64> {
+    if let Some(n) = RE_DASH_EP_TRAILING
+        .captures(stem)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .filter(|n| (1..=999).contains(n))
+    {
+        return Some(n);
+    }
+    if let Some(n) = RE_DASH_EP_LEADING
+        .captures(stem)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .filter(|n| (1..=99).contains(n))
+    {
+        return Some(n);
+    }
+    RE_DASH_EP_MIDDLE
+        .captures(stem)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .filter(|n| (1..=999).contains(n))
 }
 
 /// Clean a raw filename stem into a readable title.
@@ -704,13 +807,23 @@ fn is_season_dir_name(name: &str) -> bool {
     season_from_name(name).is_some()
 }
 
-/// Smallest episode number not yet used in a season.
-fn next_free_episode(used: &std::collections::HashSet<i64>) -> i64 {
-    let mut n = 1;
-    while used.contains(&n) {
-        n += 1;
+/// First window of `len` consecutive episode numbers that are all free in
+/// `used`, scanning from 1 upward. A multi-episode file (`S01E01E02`)
+/// needs its numbers side by side, so on a collision the whole span moves
+/// to the next free window instead of being torn apart.
+fn next_free_block(
+    used: &std::collections::HashSet<i64>,
+    len: i64,
+) -> std::ops::RangeInclusive<i64> {
+    let len = len.max(1);
+    let mut start = 1i64;
+    loop {
+        let end = start + len - 1;
+        if (start..=end).all(|n| !used.contains(&n)) {
+            return start..=end;
+        }
+        start += 1;
     }
-    n
 }
 
 fn is_generic_dir_name(name: &str) -> bool {
@@ -982,35 +1095,43 @@ async fn import_as_series(
         .execute(pool)
         .await?;
 
-    let mut count = 0usize;
+    let mut episodes = 0usize;
     let mut season_ids: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
     // (season_id, number) is UNIQUE: packs may repeat an episode (qualities,
     // multi-part rips) or contain files without a parseable number. Neither
-    // may abort the import, so collisions get the next free number.
+    // may abort the import, so collisions get the next free number — for a
+    // multi-episode file the whole span moves to a free window of the same
+    // length rather than being torn apart.
     let mut used_numbers: std::collections::HashMap<i64, std::collections::HashSet<i64>> =
         std::collections::HashMap::new();
 
-    for f in files {
-        let (season_no, requested) = match parse_episode(f) {
-            Some((s, e)) => (s, Some(e)),
-            None => (1, None),
-        };
+    for (count, f) in files.iter().enumerate() {
+        let parsed = parse_episode(f);
+        let season_no = parsed.map(|r| r.season).unwrap_or(1);
         let used = used_numbers.entry(season_no).or_default();
-        let free = next_free_episode(used);
-        let ep_no = match requested {
-            Some(e) if !used.contains(&e) => e,
-            Some(e) => {
+        // Numbers this file occupies: its own range while still free,
+        // otherwise a free window of the same length; a file without a
+        // parseable number takes the next free single number.
+        let numbers: Vec<i64> = match parsed {
+            Some(r) if (r.first..=r.last).all(|n| !used.contains(&n)) => (r.first..=r.last).collect(),
+            Some(r) => {
+                let window = next_free_block(used, r.last - r.first + 1);
                 tracing::warn!(
-                    "import: {} duplicates S{:02}E{:02}, storing it as episode {free}",
+                    "import: {} duplicates S{:02}E{:02}-{:02}, storing it as episodes {}-{}",
                     f.display(),
                     season_no,
-                    e
+                    r.first,
+                    r.last,
+                    window.start(),
+                    window.end()
                 );
-                free
+                window.collect()
             }
-            None => free,
+            None => next_free_block(used, 1).collect(),
         };
-        used.insert(ep_no);
+        for &n in &numbers {
+            used.insert(n);
+        }
         let season_id = match season_ids.get(&season_no) {
             Some(id) => id.clone(),
             None => {
@@ -1027,18 +1148,20 @@ async fn import_as_series(
         };
 
         let src_ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mkv").to_lowercase();
-        let episode_id = Uuid::new_v4().to_string();
+        // One physical file and one HLS package per source file; every
+        // episode row of a multi-episode span points at them.
+        let package_id = Uuid::new_v4().to_string();
         let season_dir = series_dir.join(format!("Season {:02}", season_no));
         std::fs::create_dir_all(&season_dir).ok();
         let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
-        let dest = season_dir.join(format!("{episode_id}.{src_ext}"));
+        let dest = season_dir.join(format!("{package_id}.{src_ext}"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
 
         if !link_or_copy(f, &dest, force_copy).await {
             return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
         }
         let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
-        let hls_dir = season_dir.join(format!("{episode_id}.hls"));
+        let hls_dir = season_dir.join(format!("{package_id}.hls"));
         let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
         let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
         let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
@@ -1073,47 +1196,60 @@ async fn import_as_series(
             })
             .await;
         }
-        // A poster is part of the episode record, not something the UI
-        // generates on page open. Failure must not fail the import.
-        let poster_name = format!("episode-{episode_id}");
-        let poster_path = match crate::services::posters::generate_episode_poster(
-            prep_cfg.ffmpeg,
-            &dest,
-            &data_dir.join("posters"),
-            &poster_name,
-            probe.duration,
-        )
-        .await
-        {
-            Ok(name) => Some(name),
-            Err(e) => {
-                tracing::warn!("poster generation failed for {}: {e}", f.display());
-                None
-            }
-        };
 
-        sqlx::query(
-            "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format, poster_path)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .bind(&episode_id)
-        .bind(&season_id)
-        .bind(ep_no)
-        .bind(duration)
-        .bind(&rel_dest)
-        .bind(original_name)
-        .bind(container)
-        .bind(poster_path)
-        .execute(pool)
-        .await?;
+        let rel_hls = hls_dir
+            .strip_prefix(data_dir)
+            .unwrap_or(&hls_dir)
+            .to_string_lossy()
+            .to_string();
         let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
-        sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
-            .bind(&episode_id).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
-            .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
-        count += 1;
+
+        // One row per episode number: a multi-episode file (S01E01E02)
+        // yields several records sharing the same source file and HLS
+        // package, each with its own poster.
+        for &ep_no in &numbers {
+            let episode_id = Uuid::new_v4().to_string();
+            // A poster is part of the episode record, not something the UI
+            // generates on page open. Failure must not fail the import.
+            let poster_name = format!("episode-{episode_id}");
+            let poster_path = match crate::services::posters::generate_episode_poster(
+                prep_cfg.ffmpeg,
+                &dest,
+                &data_dir.join("posters"),
+                &poster_name,
+                probe.duration,
+            )
+            .await
+            {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    tracing::warn!("poster generation failed for {}: {e}", f.display());
+                    None
+                }
+            };
+
+            sqlx::query(
+                "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format, poster_path)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(&episode_id)
+            .bind(&season_id)
+            .bind(ep_no)
+            .bind(duration)
+            .bind(&rel_dest)
+            .bind(&original_name)
+            .bind(&container)
+            .bind(poster_path)
+            .execute(pool)
+            .await?;
+            sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(&episode_id).bind(&rel_hls)
+                .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
+            episodes += 1;
+        }
     }
 
-    Ok(ImportOutcome { films_imported: 0, series_imported: count, film_ids: Vec::new(), series_ids: vec![series_id] })
+    Ok(ImportOutcome { films_imported: 0, series_imported: episodes, film_ids: Vec::new(), series_ids: vec![series_id] })
 }
 
 #[cfg(test)]
@@ -1436,7 +1572,12 @@ mod tests {
     // ---- season/episode detection -----------------------------------------
 
     fn ep(path: &str) -> Option<(i64, i64)> {
-        parse_episode(Path::new(path))
+        parse_episode(Path::new(path)).map(|r| (r.season, r.first))
+    }
+
+    /// Full reference including the end of a multi-episode span.
+    fn ep_span(path: &str) -> Option<(i64, i64, i64)> {
+        parse_episode(Path::new(path)).map(|r| (r.season, r.first, r.last))
     }
 
     #[test]
@@ -1455,8 +1596,50 @@ mod tests {
         assert_eq!(ep("/dl/Show/Season 1/Episode 5.mkv"), Some((1, 5)));
         assert_eq!(ep("/dl/Show/Сезон 1/Серия 3.mkv"), Some((1, 3)));
         assert_eq!(ep("/dl/The.Office.US.S03E04.mkv"), Some((3, 4)));
-        // No season folder in sight → not an episode.
-        assert_eq!(ep("/dl/Show/Show - 04.mkv"), None);
+        // No season folder: a dash-isolated number in the file name still
+        // reads as an episode of season 1.
+        assert_eq!(ep("/dl/Show/Show - 04.mkv"), Some((1, 4)));
+        assert_eq!(ep("/dl/Show/04 - Show.mkv"), Some((1, 4)));
+        assert_eq!(ep("/dl/Show/Show - 04 - Title.mkv"), Some((1, 4)));
+    }
+
+    #[test]
+    fn detects_multi_episode_spans() {
+        assert_eq!(ep_span("/dl/Show.S01E01E02.mkv"), Some((1, 1, 2)));
+        assert_eq!(ep_span("/dl/Show.S01E01-E02.mkv"), Some((1, 1, 2)));
+        assert_eq!(ep_span("/dl/Show.S01E01 E02.mkv"), Some((1, 1, 2)));
+        assert_eq!(ep_span("/dl/Show.1x01x02.mkv"), Some((1, 1, 2)));
+        assert_eq!(ep_span("/dl/Show/Season 1/E01-E03.mkv"), Some((1, 1, 3)));
+        // A title after the numbers never extends the span.
+        assert_eq!(ep_span("/dl/Show.S01E02.The.Finale.mkv"), Some((1, 2, 2)));
+        assert_eq!(ep_span("/dl/Show.S01E02.1080p.mkv"), Some((1, 2, 2)));
+    }
+
+    #[test]
+    fn detects_cjk_episode_markers() {
+        assert_eq!(ep("/dl/Show/第02話.mkv"), Some((1, 2)));
+        assert_eq!(ep("/dl/Show/第2话.mkv"), Some((1, 2)));
+        assert_eq!(ep("/dl/Show/Show 第3集.mkv"), Some((1, 3)));
+        assert_eq!(ep_span("/dl/Show/第01-02話.mkv"), Some((1, 1, 2)));
+        // Season marker in a folder name.
+        assert_eq!(ep("/dl/Show/第2季/01.mkv"), Some((2, 1)));
+        assert_eq!(ep("/dl/Show/第2季/第03話.mkv"), Some((2, 3)));
+    }
+
+    #[test]
+    fn free_episode_blocks_stay_contiguous() {
+        let empty: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        // Nothing used yet → the span starts at 1.
+        assert_eq!(next_free_block(&empty, 2), 1..=2);
+        assert_eq!(next_free_block(&empty, 1), 1..=1);
+
+        let used: std::collections::HashSet<i64> = [1, 2, 4].into_iter().collect();
+        // Single numbers skip the used ones.
+        assert_eq!(next_free_block(&used, 1), 3..=3);
+        // A span needs consecutive free numbers: 3 is taken-free but 3..=4
+        // collides with 4, so the window moves to 5..=6.
+        assert_eq!(next_free_block(&used, 2), 5..=6);
+        assert_eq!(next_free_block(&used, 3), 5..=7);
     }
 
     #[test]
@@ -1468,6 +1651,13 @@ mod tests {
         assert_eq!(ep("/dl/E.T.1982.mkv"), None);
         assert_eq!(ep("/dl/2021/Movie.mkv"), None); // a year folder is no season
         assert_eq!(ep("/dl/Movie.Pack/CD1/Movie.mkv"), None);
+        // A number before a dash is a title, not an episode: the leading
+        // dash form is capped at 99.
+        assert_eq!(ep("/dl/300 - Rise of an Empire.mkv"), None);
+        assert_eq!(ep("/dl/2012 - The Movie.mkv"), None);
+        // Quality/build suffixes are no episode numbers.
+        assert_eq!(ep("/dl/Show - 1080p.mkv"), None);
+        assert_eq!(ep("/dl/Show.Name.x264-GROUP.mkv"), None);
     }
 
     // ---- suggested titles -------------------------------------------------
@@ -1792,6 +1982,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(numbers, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn imports_files_without_season_folders_and_multi_episode_spans() {
+        if !have_ffmpeg() {
+            eprintln!("skipping: ffmpeg/ffprobe not available");
+            return;
+        }
+        let tmp = TempDir::new("import-no-season");
+        let dl_dir = tmp.path().join("downloads");
+        let root = dl_dir.join("Show.Name");
+        // Poster generation needs a clip long enough for its frame offsets
+        // and big enough for a >2KB JPEG, so this fixture is not the usual
+        // 0.2s 64x48 testsrc.
+        let first = root.join("Show - 01.mkv");
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=10",
+                "-c:v", "mpeg4", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&first)
+            .status()
+            .expect("ffmpeg must be on PATH for this test");
+        assert!(status.success(), "ffmpeg failed to create {}", first.display());
+        std::fs::copy(&first, root.join("Show - 02.mkv")).unwrap();
+        std::fs::copy(&first, root.join("Show.S01E03E04.mkv")).unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let pool = test_pool().await;
+        let id = insert_download(&pool, "Show.Name", &dl_dir, &root).await;
+
+        let outcome = import_download(&pool, &data_dir, &local_prep(), id, None, None, None, None)
+            .await
+            .expect("import");
+        assert_eq!(outcome.films_imported, 0);
+        // "Show - 01", "Show - 02" and the span E03-E04 → four episodes.
+        assert_eq!(outcome.series_imported, 4);
+
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT s.number, e.number FROM episodes e
+             JOIN seasons s ON s.id = e.season_id
+             ORDER BY s.number, e.number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(1, 1), (1, 2), (1, 3), (1, 4)]);
+
+        // The two halves of the span are separate episode records over the
+        // same source file and HLS package.
+        let span_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT e.file_path FROM episodes e
+             JOIN seasons s ON s.id = e.season_id
+             WHERE e.number IN (3, 4) ORDER BY e.number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(span_paths.len(), 2);
+        assert_eq!(span_paths[0], span_paths[1], "span rows must share the file");
+        assert!(data_dir.join(&span_paths[0]).exists());
+
+        // Every episode got its own poster.
+        let posters: i64 =
+            sqlx::query_scalar("SELECT COUNT(poster_path) FROM episodes WHERE poster_path IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(posters, 4);
     }
 
     #[tokio::test]
