@@ -4,6 +4,7 @@ import { FiLogOut, FiSearch, FiSettings, FiUser } from 'react-icons/fi'
 import { useAuth } from '../../features/auth/AuthContext'
 import { Avatar } from '../ui'
 import { Dropdown } from '../ui/Dropdown'
+import { NotificationsBell } from './NotificationsBell'
 
 export function Topbar() {
   const { user, logout } = useAuth()
@@ -30,7 +31,8 @@ export function Topbar() {
         />
       </form>
 
-      <div className="ml-auto">
+      <div className="ml-auto flex items-center gap-1">
+        <NotificationsBell />
         <Dropdown
           width="w-56"
           trigger={() => (

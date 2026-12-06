@@ -60,6 +60,7 @@ async fn main() {
         data_dir,
         qb,
         task_events: services::import_jobs::TaskEvents::new(),
+        notify: services::notifications::NotificationEvents::new(),
         task_processes: services::import_jobs::TaskProcesses::default(),
         transcoder,
         poster_batches: services::poster_batch::PosterBatches::default(),

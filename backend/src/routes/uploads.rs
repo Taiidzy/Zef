@@ -159,7 +159,7 @@ async fn complete(State(state): State<Arc<AppState>>, auth: crate::auth::session
     // `completed`/`failed` and drops the reservation) or must die immediately:
     // a dead session never keeps its storage reservation.
     let assembled = upload_root.join(&filename);
-    match register(&state, &id, &filename, total, &upload_root, &assembled).await {
+    match register(&state, &id, &filename, total, &upload_root, &assembled, auth.user.id).await {
         Ok(job_id) => Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"upload_id": id,"job_id": job_id})))),
         Err(e) => {
             let _ = sqlx::query("UPDATE upload_sessions SET status='failed',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1")
@@ -189,7 +189,7 @@ async fn assemble(upload_root: &FsPath, filename: &str, total: i64, chunks: i64)
 /// Register the assembled file in `downloads` and hand it to the import
 /// pipeline. On success the session is `importing` and owned by the import
 /// job; on error the caller marks it `failed` and releases the reservation.
-async fn register(state: &Arc<AppState>, id: &str, filename: &str, total: i64, upload_root: &FsPath, assembled: &FsPath) -> ApiResult<i64> {
+async fn register(state: &Arc<AppState>, id: &str, filename: &str, total: i64, upload_root: &FsPath, assembled: &FsPath, initiator: i64) -> ApiResult<i64> {
     let hash = format!("upload:{id}");
     let inserted = sqlx::query("INSERT INTO downloads (hash,name,save_path,content_path,status,progress,downloaded_size,total_size,download_speed,upload_speed,ratio,category,eta_seconds,seeds,leeches,zef_added,added_at,updated_at) VALUES (?1,?2,?3,?4,'completed',100,?5,?5,0,0,0,NULL,NULL,0,0,0,datetime('now'),datetime('now'))")
         .bind(&hash).bind(filename).bind(upload_root.to_string_lossy().to_string()).bind(assembled.to_string_lossy().to_string()).bind(total).execute(&state.pool).await?;
@@ -198,7 +198,7 @@ async fn register(state: &Arc<AppState>, id: &str, filename: &str, total: i64, u
     let force = match sqlx::query_scalar::<_,Option<String>>("SELECT kind FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?.as_deref() { Some("film") => Some(ForceKind::Film), Some("series") => Some(ForceKind::Series), _ => None };
     let title: Option<String> = sqlx::query_scalar("SELECT title FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?;
     let description: Option<String> = sqlx::query_scalar("SELECT description FROM upload_sessions WHERE id=?1").bind(id).fetch_one(&state.pool).await?;
-    let job_id = crate::services::import_jobs::start_import(state,&hash,force,title,description).await?;
+    let job_id = crate::services::import_jobs::start_import(state,&hash,force,title,description,Some(initiator)).await?;
     Ok(job_id)
 }
 

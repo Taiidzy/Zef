@@ -18,6 +18,7 @@ pub(crate) mod favorites;
 pub(crate) mod films;
 pub(crate) mod internal;
 pub(crate) mod media;
+pub(crate) mod notifications;
 pub(crate) mod player;
 pub(crate) mod serials;
 pub(crate) mod settings;
@@ -113,6 +114,7 @@ pub fn build_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .nest("/api/downloads", downloads::router())
         .nest("/api/uploads", uploads::router())
         .nest("/api/tasks", tasks::router())
+        .nest("/api/notifications", notifications::router())
         .nest("/api/transcoder", transcoder::router())
         .nest("/api/variants", variants::router())
         .nest("/api/player", player::router())

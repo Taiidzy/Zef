@@ -13,6 +13,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub qb: QbClient,
     pub task_events: TaskEvents,
+    /// Broadcast bus for in-app notification events (bell toasts).
+    pub notify: crate::services::notifications::NotificationEvents,
     pub task_processes: crate::services::import_jobs::TaskProcesses,
     /// Client for the separate on-the-fly transcoder service.
     pub transcoder: crate::services::transcoder::Transcoder,

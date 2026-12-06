@@ -6,6 +6,24 @@ export interface PublicUser {
   created_at: string
 }
 
+/** One in-app notification row (bell history). */
+export interface Notification {
+  id: number
+  kind: 'import_started' | 'import_completed' | 'import_failed' | 'episode_added'
+  title: string
+  body: string | null
+  /** Where the click should navigate (null = stay on the page). */
+  ref_type: 'import_job' | 'film' | 'series' | null
+  ref_id: string | null
+  read: boolean
+  created_at: string
+}
+
+export interface NotificationPage {
+  items: Notification[]
+  unread: number
+}
+
 export interface AuthStatus {
   authenticated: boolean
   user: PublicUser | null

@@ -203,6 +203,7 @@ async fn import_one(
         force,
         req.title.clone(),
         req.description.clone(),
+        Some(auth.user.id),
     )
     .await?;
 

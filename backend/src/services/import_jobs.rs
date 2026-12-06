@@ -206,12 +206,16 @@ fn parse_id_list(raw: Option<String>) -> Vec<String> {
 
 /// Kick off an import for a downloaded torrent. Returns the new job id; the
 /// actual work runs in a spawned task.
+///
+/// `initiator` is the user who pressed the button: notifications about this
+/// job go to them plus every admin.
 pub async fn start_import(
     state: &Arc<AppState>,
     hash: &str,
     force: Option<ForceKind>,
     title: Option<String>,
     description: Option<String>,
+    initiator: Option<i64>,
 ) -> ApiResult<i64> {
     let dl: Option<Download> = sqlx::query_as("SELECT * FROM downloads WHERE hash = ?1")
         .bind(hash)
@@ -219,12 +223,24 @@ pub async fn start_import(
         .await?;
     let Some(dl) = dl else { return Err(ApiError::NotFound) };
 
-    let res = sqlx::query("INSERT INTO import_jobs (download_id, status, phase) VALUES (?1, 'queued', 'queued')")
-        .bind(dl.id)
-        .execute(&state.pool)
-        .await?;
+    let res = sqlx::query(
+        "INSERT INTO import_jobs (download_id, status, phase, initiator_id) VALUES (?1, 'queued', 'queued', ?2)",
+    )
+    .bind(dl.id)
+    .bind(initiator)
+    .execute(&state.pool)
+    .await?;
     let job_id = res.last_insert_rowid();
     emit(&state.pool, &state.task_events, job_id).await;
+    // A notification failure must never block the import itself.
+    let _ = crate::services::notifications::notify_import_started(
+        &state.pool,
+        &state.notify,
+        initiator,
+        job_id,
+        &dl.name,
+    )
+    .await;
 
     let control = state.task_processes.begin(TaskKind::Import, job_id);
     let st = state.clone();
@@ -286,12 +302,24 @@ pub async fn start_import(
                              updated_at = datetime('now')
                          WHERE id = ?3",
                     )
-                    .bind(film_ids)
-                    .bind(series_ids)
+                    .bind(film_ids.clone())
+                    .bind(series_ids.clone())
                     .bind(job_id)
                     .execute(&st.pool)
                     .await;
                     emit(&st.pool, &st.task_events, job_id).await;
+                    // Summary + one row per episode of every imported show.
+                    let films: Vec<String> = serde_json::from_str(&film_ids).unwrap_or_default();
+                    let series: Vec<String> = serde_json::from_str(&series_ids).unwrap_or_default();
+                    let _ = crate::services::notifications::notify_import_completed(
+                        &st.pool,
+                        &st.notify,
+                        initiator,
+                        job_id,
+                        &films,
+                        &series,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     let _ = sqlx::query(
@@ -302,6 +330,14 @@ pub async fn start_import(
                     .execute(&st.pool)
                     .await;
                     emit(&st.pool, &st.task_events, job_id).await;
+                    let _ = crate::services::notifications::notify_import_failed(
+                        &st.pool,
+                        &st.notify,
+                        initiator,
+                        job_id,
+                        &e.to_string(),
+                    )
+                    .await;
                 }
             }}
             // Terminal outcome reached: release the upload reservation (no-op
@@ -322,6 +358,14 @@ pub async fn start_import(
             .execute(&st.pool)
             .await;
             emit(&st.pool, &st.task_events, job_id).await;
+            let _ = crate::services::notifications::notify_import_failed(
+                &st.pool,
+                &st.notify,
+                initiator,
+                job_id,
+                "задача импорта неожиданно завершилась (паника)",
+            )
+            .await;
             st.task_processes.finish(TaskKind::Import, job_id);
         }
     });

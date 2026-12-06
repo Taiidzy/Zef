@@ -277,6 +277,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/nonexistent"),
             qb,
             task_events: crate::services::import_jobs::TaskEvents::new(),
+            notify: crate::services::notifications::NotificationEvents::new(),
             task_processes: crate::services::import_jobs::TaskProcesses::default(),
             transcoder: crate::services::transcoder::Transcoder::new(
                 crate::config::TranscoderConfig::disabled(),
@@ -306,6 +307,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/nonexistent"),
             qb,
             task_events: crate::services::import_jobs::TaskEvents::new(),
+            notify: crate::services::notifications::NotificationEvents::new(),
             task_processes: crate::services::import_jobs::TaskProcesses::default(),
             transcoder: crate::services::transcoder::Transcoder::new(
                 crate::config::TranscoderConfig::disabled(),

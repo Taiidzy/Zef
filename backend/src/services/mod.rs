@@ -1,6 +1,7 @@
 pub mod settings;
 pub mod cleanup;
 pub mod import_jobs;
+pub mod notifications;
 pub mod storage;
 pub mod ffprobe;
 pub mod paths;
