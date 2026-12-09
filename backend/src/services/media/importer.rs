@@ -994,64 +994,80 @@ async fn import_as_films(
     for f in files {
         let src_ext = f.extension().and_then(|e| e.to_str()).unwrap_or("mkv").to_lowercase();
         let uuid = Uuid::new_v4().to_string();
-        let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
         let dest = films_dir.join(format!("{uuid}.{src_ext}"));
-        let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        if !link_or_copy(f, &dest, force_copy).await {
-            return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
-        }
-        let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
         let hls_dir = films_dir.join(format!("{uuid}.hls"));
-        let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
-        let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
-        let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
-        let h = progress.cloned(); let name = label.clone(); let kind = Some("film".to_string());
-        let control = progress.and_then(|h| h.control.clone());
-        crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
-            let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
-        }).await?;
-        if let Some(h) = progress {
-            h.report(&ProgressUpdate {
-                phase: "importing".into(),
-                total,
-                done: count + 1,
-                current: Some(label),
-                kind: None,
-            })
-            .await;
+        let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+
+        // All fallible work of one iteration. If any step fails, free
+        // everything this iteration created — the source copy, the HLS
+        // package and its `.partial` staging folder — before propagating:
+        // a failed or cancelled import must not leak files that no library
+        // row points at.
+        let iteration: ApiResult<()> = async {
+            let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
+            if !link_or_copy(f, &dest, force_copy).await {
+                return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
+            }
+            let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
+            let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
+            let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
+            let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
+            let h = progress.cloned(); let name = label.clone(); let kind = Some("film".to_string());
+            let control = progress.and_then(|h| h.control.clone());
+            crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+                let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
+            }).await?;
+            if let Some(h) = progress {
+                h.report(&ProgressUpdate {
+                    phase: "importing".into(),
+                    total,
+                    done: count + 1,
+                    current: Some(label),
+                    kind: None,
+                })
+                .await;
+            }
+
+            let duration = probe.duration.map(|d| d as i64);
+            let container = probe.container.clone();
+
+            let title = title_override
+                .map(str::to_string)
+                .unwrap_or_else(|| film_title(std::slice::from_ref(f), root, torrent_name));
+            let poster_src = find_poster_near(f, root);
+            let poster = copy_poster(data_dir, poster_src, force_copy).await?;
+            let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
+            let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
+
+            sqlx::query(
+                "INSERT INTO films (id, title, description, year, duration_seconds, file_path, original_name, container_format, poster_path)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(&uuid)
+            .bind(&title)
+            .bind(description_override)
+            .bind(duration)
+            .bind(&rel_dest)
+            .bind(original_name)
+            .bind(container)
+            .bind(poster)
+            .execute(pool)
+            .await?;
+            // Store the size the player actually receives (display geometry,
+            // capped and evened), never the raw coded size of the source.
+            let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
+            sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('film', ?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(&uuid).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
+                .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
+            Ok(())
         }
-
-        let duration = probe.duration.map(|d| d as i64);
-        let container = probe.container.clone();
-
-        let title = title_override
-            .map(str::to_string)
-            .unwrap_or_else(|| film_title(std::slice::from_ref(f), root, torrent_name));
-        let poster_src = find_poster_near(f, root);
-        let poster = copy_poster(data_dir, poster_src, force_copy).await?;
-        let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
-        let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
-
-        sqlx::query(
-            "INSERT INTO films (id, title, description, year, duration_seconds, file_path, original_name, container_format, poster_path)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .bind(&uuid)
-        .bind(&title)
-        .bind(description_override)
-        .bind(duration)
-        .bind(&rel_dest)
-        .bind(original_name)
-        .bind(container)
-        .bind(poster)
-        .execute(pool)
-        .await?;
-        // Store the size the player actually receives (display geometry,
-        // capped and evened), never the raw coded size of the source.
-        let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
-        sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('film', ?1, ?2, ?3, ?4, ?5, ?6)")
-            .bind(&uuid).bind(hls_dir.strip_prefix(data_dir).unwrap_or(&hls_dir).to_string_lossy().to_string())
-            .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
+        .await;
+        if let Err(e) = iteration {
+            let _ = tokio::fs::remove_file(&dest).await;
+            let _ = tokio::fs::remove_dir_all(&hls_dir).await;
+            let _ = tokio::fs::remove_dir_all(format!("{}.partial", hls_dir.display())).await;
+            return Err(e);
+        }
         count += 1;
         film_ids.push(uuid);
     }
@@ -1152,100 +1168,123 @@ async fn import_as_series(
         // episode row of a multi-episode span points at them.
         let package_id = Uuid::new_v4().to_string();
         let season_dir = series_dir.join(format!("Season {:02}", season_no));
-        std::fs::create_dir_all(&season_dir).ok();
-        let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
         let dest = season_dir.join(format!("{package_id}.{src_ext}"));
+        let hls_dir = season_dir.join(format!("{package_id}.hls"));
         let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
 
-        if !link_or_copy(f, &dest, force_copy).await {
-            return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
+        // All fallible work of one iteration. On failure the files this
+        // iteration created are freed before the error propagates, and a
+        // show that never produced a single episode is rolled back whole
+        // instead of staying in the library as an empty row.
+        let iteration: ApiResult<()> = async {
+            std::fs::create_dir_all(&season_dir).ok();
+            let probe = ffprobe::probe(prep_cfg.ffprobe, f).await.ok();
+            if !link_or_copy(f, &dest, force_copy).await {
+                return Err(ApiError::bad_request(format!("Failed to link or copy file {}", f.display())));
+            }
+            let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
+            let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
+            let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
+            let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
+            let h = progress.cloned(); let name = label.clone(); let kind = Some("series".to_string()); let series_total = files.len();
+            let control = progress.and_then(|h| h.control.clone());
+            crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
+                let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total: series_total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
+            }).await?;
+            if let Some(h) = progress {
+                h.report(&ProgressUpdate {
+                    phase: "importing".into(),
+                    total: files.len(),
+                    done: count + 1,
+                    current: Some(label.clone()),
+                    kind: None,
+                })
+                .await;
+            }
+
+            let duration = probe.duration.map(|d| d as i64);
+            let container = probe.container.clone();
+            let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
+            let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
+
+            if let Some(h) = progress {
+                h.report(&ProgressUpdate {
+                    phase: "posters".into(),
+                    total: files.len(),
+                    done: count + 1,
+                    current: Some(format!("{label} — постер")),
+                    kind: None,
+                })
+                .await;
+            }
+
+            let rel_hls = hls_dir
+                .strip_prefix(data_dir)
+                .unwrap_or(&hls_dir)
+                .to_string_lossy()
+                .to_string();
+            let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
+
+            // One row per episode number: a multi-episode file (S01E01E02)
+            // yields several records sharing the same source file and HLS
+            // package, each with its own poster.
+            for &ep_no in &numbers {
+                let episode_id = Uuid::new_v4().to_string();
+                // A poster is part of the episode record, not something the UI
+                // generates on page open. Failure must not fail the import.
+                let poster_name = format!("episode-{episode_id}");
+                let poster_path = match crate::services::posters::generate_episode_poster(
+                    prep_cfg.ffmpeg,
+                    &dest,
+                    &data_dir.join("posters"),
+                    &poster_name,
+                    probe.duration,
+                )
+                .await
+                {
+                    Ok(name) => Some(name),
+                    Err(e) => {
+                        tracing::warn!("poster generation failed for {}: {e}", f.display());
+                        None
+                    }
+                };
+
+                sqlx::query(
+                    "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format, poster_path)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .bind(&episode_id)
+                .bind(&season_id)
+                .bind(ep_no)
+                .bind(duration)
+                .bind(&rel_dest)
+                .bind(&original_name)
+                .bind(&container)
+                .bind(poster_path)
+                .execute(pool)
+                .await?;
+                sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
+                    .bind(&episode_id).bind(&rel_hls)
+                    .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
+                episodes += 1;
+            }
+            Ok(())
         }
-        let Some(probe) = probe else { return Err(ApiError::bad_request(format!("No probe result for {}", f.display()))) };
-        let hls_dir = season_dir.join(format!("{package_id}.hls"));
-        let max_height = settings::transcoding(pool, &crate::config::Config::from_env()).await?.max_resolution;
-        let threads = settings::get_i64(pool, settings::KEY_FFMPEG_THREADS).await?;
-        let (preset, crf) = settings::ffmpeg_encode_params(pool).await?;
-        let h = progress.cloned(); let name = label.clone(); let kind = Some("series".to_string()); let series_total = files.len();
-        let control = progress.and_then(|h| h.control.clone());
-        crate::services::prep::prepare_package(prep_cfg, data_dir, &dest, &hls_dir, &probe, max_height, preset.as_str(), crf.as_str(), threads, control.as_ref(), move |_secs, pct| {
-            let h = h.clone(); let name = name.clone(); let kind = kind.clone(); Box::pin(async move { if let (Some(h), Some(pct)) = (h, pct) { h.report(&ProgressUpdate { phase: "preparing_hls".into(), total: series_total, done: count, current: Some(format!("{name} — {pct:.0}%")), kind }).await; } })
-        }).await?;
-        if let Some(h) = progress {
-            h.report(&ProgressUpdate {
-                phase: "importing".into(),
-                total: files.len(),
-                done: count + 1,
-                current: Some(label.clone()),
-                kind: None,
-            })
-            .await;
-        }
-
-        let duration = probe.duration.map(|d| d as i64);
-        let container = probe.container.clone();
-        let original_name = f.file_name().map(|s| s.to_string_lossy().to_string());
-        let rel_dest = dest.strip_prefix(data_dir).unwrap_or(&dest).to_string_lossy().to_string();
-
-        if let Some(h) = progress {
-            h.report(&ProgressUpdate {
-                phase: "posters".into(),
-                total: files.len(),
-                done: count + 1,
-                current: Some(format!("{label} — постер")),
-                kind: None,
-            })
-            .await;
-        }
-
-        let rel_hls = hls_dir
-            .strip_prefix(data_dir)
-            .unwrap_or(&hls_dir)
-            .to_string_lossy()
-            .to_string();
-        let (out_w, out_h) = crate::services::media::preparer::output_dimensions(&probe, max_height);
-
-        // One row per episode number: a multi-episode file (S01E01E02)
-        // yields several records sharing the same source file and HLS
-        // package, each with its own poster.
-        for &ep_no in &numbers {
-            let episode_id = Uuid::new_v4().to_string();
-            // A poster is part of the episode record, not something the UI
-            // generates on page open. Failure must not fail the import.
-            let poster_name = format!("episode-{episode_id}");
-            let poster_path = match crate::services::posters::generate_episode_poster(
-                prep_cfg.ffmpeg,
-                &dest,
-                &data_dir.join("posters"),
-                &poster_name,
-                probe.duration,
-            )
-            .await
-            {
-                Ok(name) => Some(name),
-                Err(e) => {
-                    tracing::warn!("poster generation failed for {}: {e}", f.display());
-                    None
+        .await;
+        if let Err(e) = iteration {
+            let _ = tokio::fs::remove_file(&dest).await;
+            let _ = tokio::fs::remove_dir_all(&hls_dir).await;
+            let _ = tokio::fs::remove_dir_all(format!("{}.partial", hls_dir.display())).await;
+            if episodes == 0 {
+                // Nothing of this show was imported: drop the row, its
+                // poster and the folder rather than leaving an empty series.
+                let _ = super::delete_series(pool, &series_id).await;
+                if let Some(p) = &poster {
+                    crate::services::storage::remove_owned_file(data_dir, p);
                 }
-            };
-
-            sqlx::query(
-                "INSERT INTO episodes (id, season_id, number, title, duration_seconds, file_path, original_name, container_format, poster_path)
-                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
-            )
-            .bind(&episode_id)
-            .bind(&season_id)
-            .bind(ep_no)
-            .bind(duration)
-            .bind(&rel_dest)
-            .bind(&original_name)
-            .bind(&container)
-            .bind(poster_path)
-            .execute(pool)
-            .await?;
-            sqlx::query("INSERT INTO prepared_media (media_type, media_id, hls_path, video_codec, audio_codec, width, height) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6)")
-                .bind(&episode_id).bind(&rel_hls)
-                .bind("h264").bind("aac").bind(out_w).bind(out_h).execute(pool).await?;
-            episodes += 1;
+                let _ = tokio::fs::remove_dir_all(&series_dir).await;
+            }
+            return Err(e);
         }
     }
 
@@ -2266,5 +2305,108 @@ mod tests {
         assert_eq!(kind.as_deref(), Some("series"), "kind must be series");
         assert_eq!(total, 3, "3 episodes in the job");
         assert_eq!(done, 3, "all episodes reported");
+    }
+
+    /// Recursively collect every file below `dir`.
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_film_import_frees_the_files_it_created() {
+        if !have_ffmpeg() {
+            eprintln!("skipping: ffmpeg/ffprobe not available");
+            return;
+        }
+        let tmp = TempDir::new("film-orphan");
+        let dl_dir = tmp.path().join("downloads");
+        let good = dl_dir.join("Good.Movie.mkv");
+        make_video(&good);
+        let broken = dl_dir.join("Broken.Movie.mkv");
+        std::fs::write(&broken, b"definitely not a video").unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let pool = test_pool().await;
+        let files = vec![good, broken];
+        import_as_films(&pool, &data_dir, &local_prep(), &files, &dl_dir, "Pack", None, None, false, None)
+            .await
+            .expect_err("the broken file must fail the import");
+
+        // The healthy first film stays; the failed iteration must not leave
+        // a source copy, an HLS package or a `.partial` staging folder.
+        let film_files: Vec<String> =
+            sqlx::query_scalar("SELECT file_path FROM films").fetch_all(&pool).await.unwrap();
+        assert_eq!(film_files.len(), 1, "the healthy film must survive");
+        let hls_dirs: Vec<String> = sqlx::query_scalar(
+            "SELECT hls_path FROM prepared_media WHERE media_type='film'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let mut allowed: Vec<PathBuf> = film_files.iter().map(|f| data_dir.join(f)).collect();
+        allowed.extend(hls_dirs.iter().map(|h| data_dir.join(h)));
+        let mut on_disk = Vec::new();
+        collect_files(&data_dir.join("films"), &mut on_disk);
+        assert!(!on_disk.is_empty(), "the imported film must be on disk");
+        for file in &on_disk {
+            assert!(
+                allowed.iter().any(|a| file.starts_with(a)),
+                "orphan file left by the failed import: {}",
+                file.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_series_import_rolls_back_the_empty_show() {
+        if !have_ffmpeg() {
+            eprintln!("skipping: ffmpeg/ffprobe not available");
+            return;
+        }
+        let tmp = TempDir::new("series-orphan");
+        let dl_dir = tmp.path().join("downloads");
+        let root = dl_dir.join("Show.Name.S01");
+        let broken = root.join("Season 1/01 - Pilot.mkv");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, b"definitely not a video").unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let pool = test_pool().await;
+        let files = vec![broken];
+        import_as_series(&pool, &data_dir, &local_prep(), &files, &root, "Show.Name.S01", None, None, false, None)
+            .await
+            .expect_err("the broken episode must fail the import");
+
+        let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(series, 0, "an empty show must not stay in the library");
+        let seasons: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM seasons")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(seasons, 0, "seasons must roll back with the show");
+        let episodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episodes")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(episodes, 0);
+
+        // Neither the copied source nor the show folder survives.
+        let mut leftovers = Vec::new();
+        collect_files(&data_dir.join("serials"), &mut leftovers);
+        assert!(leftovers.is_empty(), "leftover files: {:?}", leftovers);
+        let shows = data_dir.join("serials");
+        if shows.exists() {
+            assert_eq!(
+                std::fs::read_dir(&shows).unwrap().flatten().count(),
+                0,
+                "the show's directory must be removed"
+            );
+        }
     }
 }

@@ -46,6 +46,7 @@ pub async fn cleanup(
     wipe_subdir(data_dir, "films");
     wipe_subdir(data_dir, "serials");
     wipe_subdir(data_dir, "posters");
+    wipe_subdir(data_dir, "uploads");
     wipe_subdir(&data_dir.join("cache"), "transcoding");
 
     tracing::info!(

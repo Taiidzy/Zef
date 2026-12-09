@@ -160,19 +160,22 @@ async fn upload_poster(
         return Err(ApiError::bad_request("Missing poster file"));
     };
 
-    if let Some(old) = media::get_series_row(&state.pool, &id)
-        .await?
-        .and_then(|s| s.poster_path)
-    {
-        storage::remove_owned_file(&state.data_dir, &old);
-    }
-
+    // Persist the new poster first and drop the old blob only afterwards
+    // (see the film poster handler): a failed write must not lose the old file.
     let rel = save_image(&state, data, ctype).await?;
-    sqlx::query("UPDATE series SET poster_path=?1 WHERE id=?2")
+    let old = media::get_series_row(&state.pool, &id).await?.and_then(|s| s.poster_path);
+    if let Err(e) = sqlx::query("UPDATE series SET poster_path=?1 WHERE id=?2")
         .bind(&rel)
         .bind(&id)
         .execute(&state.pool)
-        .await?;
+        .await
+    {
+        posters::remove_poster(&state.data_dir.join("posters"), &rel).await;
+        return Err(e.into());
+    }
+    if let Some(old) = old.filter(|o| *o != rel) {
+        posters::remove_poster(&state.data_dir.join("posters"), &old).await;
+    }
 
     let updated = media::get_series_detail(&state.pool, &id)
         .await?
@@ -215,19 +218,21 @@ async fn upload_backdrop(
         return Err(ApiError::bad_request("Missing backdrop file"));
     };
 
-    if let Some(old) = media::get_series_row(&state.pool, &id)
-        .await?
-        .and_then(|s| s.backdrop_path)
-    {
-        storage::remove_owned_file(&state.data_dir, &old);
-    }
-
+    // Persist first, drop the old blob afterwards (see the poster handler).
     let rel = save_image(&state, data, ctype).await?;
-    sqlx::query("UPDATE series SET backdrop_path=?1 WHERE id=?2")
+    let old = media::get_series_row(&state.pool, &id).await?.and_then(|s| s.backdrop_path);
+    if let Err(e) = sqlx::query("UPDATE series SET backdrop_path=?1 WHERE id=?2")
         .bind(&rel)
         .bind(&id)
         .execute(&state.pool)
-        .await?;
+        .await
+    {
+        posters::remove_poster(&state.data_dir.join("posters"), &rel).await;
+        return Err(e.into());
+    }
+    if let Some(old) = old.filter(|o| *o != rel) {
+        posters::remove_poster(&state.data_dir.join("posters"), &old).await;
+    }
 
     let updated = media::get_series_detail(&state.pool, &id)
         .await?
@@ -396,11 +401,13 @@ async fn delete_one(
     let series = media::get_series_row(&state.pool, &id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    // Poster/backdrop blobs live in `data/posters/` while the row stores
+    // only the bare filename (see the film delete handler).
     if let Some(poster) = &series.poster_path {
-        storage::remove_owned_file(&state.data_dir, poster);
+        posters::remove_poster(&state.data_dir.join("posters"), poster).await;
     }
     if let Some(backdrop) = &series.backdrop_path {
-        storage::remove_owned_file(&state.data_dir, backdrop);
+        posters::remove_poster(&state.data_dir.join("posters"), backdrop).await;
     }
 
     // Generated episode posters and HLS packages are not FK-bound to the
@@ -412,6 +419,18 @@ async fn delete_one(
     .bind(&id)
     .fetch_all(&state.pool)
     .await?;
+
+    // The retained originals are Zef's own imported files: deleting the show
+    // must free them instead of leaking them on disk (a shared multi-episode
+    // source is removed once, escaping paths are refused).
+    media::remove_series_sources(&state.pool, &state.data_dir, &id).await?;
+
+    // Live conversions of these episodes write back into their HLS package:
+    // cancel them before the folders and job rows disappear below, or the
+    // worker recreates the package as an orphan.
+    let episode_ids: Vec<String> = episodes.iter().map(|(eid, _)| eid.clone()).collect();
+    crate::services::variants::cancel_active_variants(&state, "episode", &episode_ids).await;
+
     let hls_paths: Vec<String> = sqlx::query_scalar(
         "SELECT pm.hls_path FROM prepared_media pm
          JOIN episodes e ON e.id = pm.media_id
@@ -453,5 +472,11 @@ async fn delete_one(
     .await?;
 
     media::delete_series(&state.pool, &id).await?;
+
+    // The show's own folder holds only empty season directories by now
+    // (sources, HLS and posters were all removed above): drop the whole
+    // tree so deleted shows do not accumulate. `remove_owned_dir` refuses
+    // paths outside the data directory.
+    storage::remove_owned_dir(&state.data_dir, &format!("serials/{id}")).await;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

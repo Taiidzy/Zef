@@ -157,6 +157,37 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> VariantJobView {
     }
 }
 
+/// Cancel live conversion workers for media rows that are about to be
+/// deleted.
+///
+/// A running encode writes into the media's HLS package; if the package
+/// disappears first, the worker recreates it as an orphan directory (and its
+/// `.partial` staging folder survives). Best-effort: a job that already
+/// finished or was removed from the registry needs no cancel.
+pub async fn cancel_active_variants(
+    state: &Arc<AppState>,
+    media_type: &str,
+    media_ids: &[String],
+) {
+    if media_ids.is_empty() {
+        return;
+    }
+    let sql = format!(
+        "SELECT id FROM variant_jobs WHERE media_type = ? AND status IN ('queued','running','paused') AND media_id IN ({})",
+        crate::utils::in_placeholders(media_ids.len())
+    );
+    let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(media_type);
+    for id in media_ids {
+        query = query.bind(id);
+    }
+    let ids: Vec<i64> = query.fetch_all(&state.pool).await.unwrap_or_default();
+    for job_id in ids {
+        if let Some(control) = state.task_processes.get(crate::services::import_jobs::TaskKind::Variant, job_id) {
+            let _ = control.cancel();
+        }
+    }
+}
+
 /// Create a lower-resolution conversion job for every episode of a series.
 /// Episodes that already have the target variant or an active conversion are
 /// skipped. Returns how many jobs were created.
@@ -260,39 +291,45 @@ pub async fn start_conversion(
     // The item must already have a prepared package to attach a variant to.
     let meta = prepared_meta(state, media_type, media_id).await?;
 
-    let dup: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM prepared_variants WHERE media_type=?1 AND media_id=?2 AND height=?3",
-    )
-    .bind(media_type)
-    .bind(media_id)
-    .bind(height as i64)
-    .fetch_one(&state.pool)
-    .await?;
-    if dup > 0 {
-        return Err(ApiError::Conflict("A variant at this resolution already exists".into()));
-    }
-    let active: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM variant_jobs
-         WHERE media_type=?1 AND media_id=?2 AND height=?3 AND status IN ('queued','running','paused')",
-    )
-    .bind(media_type)
-    .bind(media_id)
-    .bind(height as i64)
-    .fetch_one(&state.pool)
-    .await?;
-    if active > 0 {
-        return Err(ApiError::Conflict("A conversion for this resolution is already in progress".into()));
-    }
-
+    // Compare-and-set: two concurrent POSTs must not both pass the checks
+    // above and enqueue the same height — the workers would share one
+    // `.variant_{h}.partial` staging folder and overwrite each other's
+    // output. A single INSERT … WHERE NOT EXISTS is atomic under SQLite's
+    // writer lock; zero rows affected means one of the two guards hit.
     let res = sqlx::query(
         "INSERT INTO variant_jobs (media_type, media_id, height, status, phase)
-         VALUES (?1, ?2, ?3, 'queued', 'queued')",
+         SELECT ?1, ?2, ?3, 'queued', 'queued'
+         WHERE NOT EXISTS (
+             SELECT 1 FROM prepared_variants
+             WHERE media_type = ?1 AND media_id = ?2 AND height = ?3
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM variant_jobs
+             WHERE media_type = ?1 AND media_id = ?2 AND height = ?3
+               AND status IN ('queued','running','paused')
+         )",
     )
     .bind(media_type)
     .bind(media_id)
     .bind(height as i64)
     .execute(&state.pool)
     .await?;
+    if res.rows_affected() == 0 {
+        let dup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prepared_variants WHERE media_type=?1 AND media_id=?2 AND height=?3",
+        )
+        .bind(media_type)
+        .bind(media_id)
+        .bind(height as i64)
+        .fetch_one(&state.pool)
+        .await?;
+        if dup > 0 {
+            return Err(ApiError::Conflict("A variant at this resolution already exists".into()));
+        }
+        return Err(ApiError::Conflict(
+            "A conversion for this resolution is already in progress".into(),
+        ));
+    }
     let job_id = res.last_insert_rowid();
 
     let control = state.task_processes.begin(TaskKind::Variant, job_id);

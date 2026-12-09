@@ -146,6 +146,10 @@ where
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
     tokio::fs::create_dir_all(tmp.join("video")).await?;
+    // Every early `?` below (encode, audio, subtitles, playlist write) would
+    // otherwise strand gigabytes in the staging folder: the guard frees it
+    // on any error return and is disarmed after the successful rename.
+    let staging = StagingGuard::new(tmp.clone());
 
     run_video(
         ffmpeg,
@@ -250,7 +254,33 @@ where
         tokio::fs::remove_dir_all(final_dir).await?;
     }
     tokio::fs::rename(tmp, final_dir).await?;
+    staging.disarm();
     Ok(())
+}
+
+/// Frees the `.partial` staging directory when preparation fails anywhere
+/// after its creation. The synchronous removal inside `Drop` only runs on
+/// the error path, so it never blocks a healthy pipeline.
+struct StagingGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 fn can_copy(probe: &MediaProbe, max_height: u32) -> bool {

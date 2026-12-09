@@ -103,9 +103,14 @@ impl TaskControl {
     }
     pub fn cancel(&self) -> ApiResult<()> {
         self.cancelled.store(true, Ordering::Release);
+        // A SIGSTOPped process group keeps queued signals undelivered until
+        // SIGCONT: resume it first, otherwise SIGTERM would sit in the queue
+        // forever, `child.wait()` would never return and the encode/import
+        // semaphore would stay held after pause → cancel.
+        let resumed = self.signal(libc::SIGCONT);
         let result = self.signal(libc::SIGTERM);
         self.changed.notify_waiters();
-        result
+        resumed.and(result)
     }
     #[cfg(unix)]
     fn signal(&self, signal: libc::c_int) -> ApiResult<()> {
@@ -222,6 +227,23 @@ pub async fn start_import(
         .fetch_optional(&state.pool)
         .await?;
     let Some(dl) = dl else { return Err(ApiError::NotFound) };
+
+    // A double click or a retried request must not start a second import:
+    // the semaphore only serialises them, it does not deduplicate, so both
+    // runs would copy the whole pack into the library.
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM import_jobs
+         WHERE download_id = ?1 AND status IN ('queued','running','paused')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(dl.id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(existing) = active {
+        return Err(ApiError::Conflict(format!(
+            "Import job {existing} is already running for this download"
+        )));
+    }
 
     let res = sqlx::query(
         "INSERT INTO import_jobs (download_id, status, phase, initiator_id) VALUES (?1, 'queued', 'queued', ?2)",
@@ -371,6 +393,53 @@ pub async fn start_import(
     });
 
     Ok(job_id)
+}
+
+/// Stop every live import and variant worker and mark their rows cancelled.
+///
+/// Used before a library wipe: both workers write into `data/`, so letting
+/// them run through a cleanup would resurrect the just-deleted files (and a
+/// partially wiped package is unplayable). Rows left `running` by a crashed
+/// process are cleared too.
+pub async fn cancel_all_active(state: &crate::state::AppState) {
+    let imports: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM import_jobs WHERE status IN ('queued','running','paused')",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let variants: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM variant_jobs WHERE status IN ('queued','running','paused')",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    for id in imports {
+        if let Some(control) = state.task_processes.get(TaskKind::Import, id) {
+            let _ = control.cancel();
+        }
+        let _ = sqlx::query(
+            "UPDATE import_jobs SET status='cancelled', phase='cancelled', updated_at=datetime('now')
+             WHERE id=?1 AND status IN ('queued','running','paused')",
+        )
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        emit(&state.pool, &state.task_events, id).await;
+    }
+    for id in variants {
+        if let Some(control) = state.task_processes.get(TaskKind::Variant, id) {
+            let _ = control.cancel();
+        }
+        let _ = sqlx::query(
+            "UPDATE variant_jobs SET status='cancelled', phase='cancelled', updated_at=datetime('now')
+             WHERE id=?1 AND status IN ('queued','running','paused')",
+        )
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+    }
 }
 
 /// An upload-backed import holds a storage reservation on its session while

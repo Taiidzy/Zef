@@ -125,10 +125,21 @@ async fn put_chunk(State(state): State<Arc<AppState>>, auth: crate::auth::sessio
         let _ = tokio::fs::remove_file(&path).await;
         return Err(ApiError::Io(e));
     }
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("INSERT INTO upload_chunks (upload_id,chunk_index,byte_size,sha256) VALUES (?1,?2,?3,?4)").bind(&id).bind(index).bind(expected).bind(digest).execute(&mut *tx).await?;
-    sqlx::query("UPDATE upload_sessions SET received_bytes=received_bytes+?1,updated_at=datetime('now') WHERE id=?2").bind(expected).bind(&id).execute(&mut *tx).await?;
-    tx.commit().await?;
+    // The chunk file is already on disk: if the database transaction fails,
+    // remove it again, otherwise the retry hits `create_new` → AlreadyExists
+    // forever and the upload can never be completed.
+    let recorded: ApiResult<()> = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("INSERT INTO upload_chunks (upload_id,chunk_index,byte_size,sha256) VALUES (?1,?2,?3,?4)").bind(&id).bind(index).bind(expected).bind(digest).execute(&mut *tx).await?;
+        sqlx::query("UPDATE upload_sessions SET received_bytes=received_bytes+?1,updated_at=datetime('now') WHERE id=?2").bind(expected).bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = recorded {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 async fn complete(State(state): State<Arc<AppState>>, auth: crate::auth::session::AuthUser, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
@@ -140,7 +151,14 @@ async fn complete(State(state): State<Arc<AppState>>, auth: crate::auth::session
     if free_bytes(state.data_dir.clone()).await? < total.saturating_add(64 * 1024 * 1024) {
         return Err(ApiError::bad_request("Insufficient storage to assemble upload; chunks were retained for resume"));
     }
-    sqlx::query("UPDATE upload_sessions SET status='assembling',updated_at=datetime('now') WHERE id=?1 AND status='uploading'").bind(&id).execute(&state.pool).await?;
+    // Compare-and-set: a concurrent `complete` may already have flipped the
+    // status, and without this check both requests would assemble the same
+    // file and register two downloads.
+    let claimed = sqlx::query("UPDATE upload_sessions SET status='assembling',updated_at=datetime('now') WHERE id=?1 AND status='uploading'")
+        .bind(&id).execute(&state.pool).await?;
+    if claimed.rows_affected() == 0 {
+        return Err(ApiError::Conflict("Upload is already being completed".into()));
+    }
     let upload_root = root(&state,&id);
     let _ = chunk_size; // persisted for resume/status; assembly uses ordered chunks.
 
@@ -162,8 +180,15 @@ async fn complete(State(state): State<Arc<AppState>>, auth: crate::auth::session
     match register(&state, &id, &filename, total, &upload_root, &assembled, auth.user.id).await {
         Ok(job_id) => Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"upload_id": id,"job_id": job_id})))),
         Err(e) => {
+            // `register` may have failed after inserting the download row:
+            // drop both the row (a permanent "completed" phantom in the
+            // list) and the assembled file — the session is failed and can
+            // never be completed again.
+            let _ = sqlx::query("DELETE FROM downloads WHERE hash = ?1")
+                .bind(format!("upload:{id}")).execute(&state.pool).await;
             let _ = sqlx::query("UPDATE upload_sessions SET status='failed',reserved_bytes=0,updated_at=datetime('now') WHERE id=?1")
                 .bind(&id).execute(&state.pool).await;
+            let _ = tokio::fs::remove_dir_all(&upload_root).await;
             Err(e)
         }
     }

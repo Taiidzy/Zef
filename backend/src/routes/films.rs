@@ -2,7 +2,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::models::film::FilmView;
-use crate::services::{media, storage};
+use crate::services::{media, posters, storage};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
@@ -117,17 +117,25 @@ async fn upload_poster(
         return Err(ApiError::bad_request("Missing poster file"));
     };
 
-    // Remove the previous poster file to avoid orphaned blobs.
-    if let Some(old) = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.poster_path) {
-        storage::remove_owned_file(&state.data_dir, &old);
-    }
-
+    // Persist the new poster first and drop the old blob only afterwards:
+    // the previous order (delete old → write new → UPDATE) lost the poster
+    // entirely when the write failed, leaving the row pointing at a file
+    // that no longer existed.
     let rel = save_image(&state, data, ctype).await?;
-    sqlx::query("UPDATE films SET poster_path=?1 WHERE id=?2")
+    let old = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.poster_path);
+    if let Err(e) = sqlx::query("UPDATE films SET poster_path=?1 WHERE id=?2")
         .bind(&rel)
         .bind(&id)
         .execute(&state.pool)
-        .await?;
+        .await
+    {
+        // The row still references the old file: remove only the new blob.
+        posters::remove_poster(&state.data_dir.join("posters"), &rel).await;
+        return Err(e.into());
+    }
+    if let Some(old) = old.filter(|o| *o != rel) {
+        posters::remove_poster(&state.data_dir.join("posters"), &old).await;
+    }
 
     let updated = media::get_film(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(updated))
@@ -159,16 +167,21 @@ async fn upload_backdrop(
         return Err(ApiError::bad_request("Missing backdrop file"));
     };
 
-    if let Some(old) = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.backdrop_path) {
-        storage::remove_owned_file(&state.data_dir, &old);
-    }
-
+    // Same order as the poster: persist first, drop the old blob afterwards.
     let rel = save_image(&state, data, ctype).await?;
-    sqlx::query("UPDATE films SET backdrop_path=?1 WHERE id=?2")
+    let old = media::get_film_row(&state.pool, &id).await?.and_then(|f| f.backdrop_path);
+    if let Err(e) = sqlx::query("UPDATE films SET backdrop_path=?1 WHERE id=?2")
         .bind(&rel)
         .bind(&id)
         .execute(&state.pool)
-        .await?;
+        .await
+    {
+        posters::remove_poster(&state.data_dir.join("posters"), &rel).await;
+        return Err(e.into());
+    }
+    if let Some(old) = old.filter(|o| *o != rel) {
+        posters::remove_poster(&state.data_dir.join("posters"), &old).await;
+    }
 
     let updated = media::get_film(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(updated))
@@ -183,12 +196,23 @@ async fn delete_one(
         return Err(ApiError::Forbidden);
     }
     let film = media::get_film_row(&state.pool, &id).await?.ok_or(ApiError::NotFound)?;
+    // Poster/backdrop blobs live in `data/posters/` while the row stores
+    // only the bare filename: `remove_owned_file(data_dir, …)` looked at
+    // `data/<name>` and silently never found them.
     if let Some(poster) = &film.poster_path {
-        storage::remove_owned_file(&state.data_dir, poster);
+        posters::remove_poster(&state.data_dir.join("posters"), poster).await;
     }
     if let Some(backdrop) = &film.backdrop_path {
-        storage::remove_owned_file(&state.data_dir, backdrop);
+        posters::remove_poster(&state.data_dir.join("posters"), backdrop).await;
     }
+    // The retained original is Zef's own imported file: freeing the film row
+    // must free it too (it used to leak on disk after every delete).
+    if !film.file_path.is_empty() {
+        storage::remove_owned_file(&state.data_dir, &film.file_path);
+    }
+    // Cancel live conversions first: their worker writes back into the HLS
+    // package and would recreate it as an orphan after the folder is gone.
+    crate::services::variants::cancel_active_variants(&state, "film", std::slice::from_ref(&id)).await;
     // Remove the generated HLS package and its variant jobs too: they are not
     // FK-bound and would otherwise stay on disk after the film is deleted.
     let hls_paths: Vec<String> = sqlx::query_scalar(

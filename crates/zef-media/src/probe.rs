@@ -102,7 +102,12 @@ pub struct MediaProbe {
 }
 
 pub async fn probe(ffprobe: &str, path: &std::path::Path) -> Result<MediaProbe, MediaError> {
-    let output = tokio::process::Command::new(ffprobe)
+    // A wedged FFprobe (broken file, stalled network mount) must not hang
+    // the caller forever: imports hold the global import permit, so one
+    // hung probe would stall every later import. `kill_on_drop` terminates
+    // the child when the timeout fires.
+    let mut command = tokio::process::Command::new(ffprobe);
+    command
         .arg("-v")
         .arg("error")
         .arg("-print_format")
@@ -110,8 +115,12 @@ pub async fn probe(ffprobe: &str, path: &std::path::Path) -> Result<MediaProbe, 
         .arg("-show_streams")
         .arg("-show_format")
         .arg(path)
-        .output()
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
         .await
+        .map_err(|_| {
+            MediaError::External(format!("ffprobe timed out after 30s: {}", path.display()))
+        })?
         .map_err(|e| MediaError::External(format!("ffprobe failed to run: {e}")))?;
 
     if !output.status.success() {

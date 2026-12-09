@@ -65,12 +65,18 @@ async fn status(
 }
 
 async fn check_binary(program: &str) -> bool {
-    tokio::process::Command::new(program)
+    // `GET /system/status` must answer even if the binary wedges: without
+    // a timeout the whole status page would hang with it.
+    let mut command = tokio::process::Command::new(program);
+    command
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), command.status())
         .await
+        .ok()
+        .and_then(Result::ok)
         .map(|s| s.success())
         .unwrap_or(false)
 }
@@ -98,6 +104,10 @@ async fn cleanup(
             )));
         }
     };
+    // Stop live workers first: a running import/variant would otherwise keep
+    // writing into the storage being wiped and repopulate the library with
+    // half-deleted files.
+    crate::services::import_jobs::cancel_all_active(&state).await;
     let res = crate::services::storage::cleanup(&state.pool, &state.data_dir, keep_downloads).await?;
     Ok(Json(res))
 }

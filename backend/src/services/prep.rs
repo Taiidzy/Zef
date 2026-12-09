@@ -324,6 +324,10 @@ where
         tokio::fs::remove_dir_all(&tmp).await?;
     }
     tokio::fs::create_dir_all(&tmp).await?;
+    // A failed download (transport error, cancelled task, disk full) must
+    // not strand the partially downloaded package on disk: the guard frees
+    // it on any error return and is disarmed after the successful swap.
+    let staging = StagingGuard::new(tmp.clone());
 
     let mut downloaded: u64 = 0;
     for f in &files {
@@ -353,8 +357,34 @@ where
         tokio::fs::remove_dir_all(out_dir).await?;
     }
     tokio::fs::rename(&tmp, out_dir).await?;
+    staging.disarm();
     tracing::info!(job = %id, files = files.len(), "remote artifact downloaded");
     Ok(())
+}
+
+/// Frees the `.partial` staging directory when the artifact download fails
+/// anywhere after its creation. The synchronous removal inside `Drop` only
+/// runs on the error path.
+struct StagingGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 #[cfg(test)]

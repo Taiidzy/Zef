@@ -152,3 +152,102 @@ pub async fn get_episode_season_series(pool: &SqlitePool, episode_id: &str) -> A
     let Some(series) = series else { return Ok(None) };
     Ok(Some((episode, season, series)))
 }
+
+/// Delete the retained source files of every episode of a series.
+///
+/// A multi-episode source is shared by several rows and must be removed only
+/// once (hence DISTINCT). `storage::remove_owned_file` refuses paths outside
+/// the data directory, so a poisoned row can never escape storage. An empty
+/// `file_path` is skipped by the query itself.
+pub async fn remove_series_sources(
+    pool: &SqlitePool,
+    data_dir: &std::path::Path,
+    series_id: &str,
+) -> ApiResult<()> {
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT e.file_path FROM episodes e
+         JOIN seasons s ON s.id = e.season_id
+         WHERE s.series_id = ?1 AND e.file_path <> ''",
+    )
+    .bind(series_id)
+    .fetch_all(pool)
+    .await?;
+    for source in &sources {
+        crate::services::storage::remove_owned_file(data_dir, source);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("sqlite");
+        sqlx::migrate!("./migrations").run(&pool).await.expect("migrations");
+        pool
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zef-src-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Seed a show whose episodes share one file, have a solo file, an empty
+    /// path and an escaping path.
+    async fn seed(pool: &SqlitePool) {
+        sqlx::query("INSERT INTO series (id, title) VALUES ('s', 'Show')")
+            .execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO seasons (id, series_id, number) VALUES ('se', 's', 1)")
+            .execute(pool).await.unwrap();
+        for (i, (id, path)) in [
+            ("e1", "shared.mkv"),
+            ("e2", "shared.mkv"),   // multi-episode file: one disk file, two rows
+            ("e3", "solo.mkv"),
+            ("e4", ""),             // row without a retained source
+            ("e5", "../escape.mkv"), // poisoned row: outside the data dir
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query("INSERT INTO episodes (id, season_id, number, file_path) VALUES (?1, 'se', ?2, ?3)")
+                .bind(id)
+                .bind(i as i64 + 1)
+                .bind(path)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn series_sources_are_freed_once_and_never_escape() {
+        let pool = pool().await;
+        seed(&pool).await;
+        let data = temp_dir("series");
+        let parent = data.parent().unwrap().to_path_buf();
+
+        std::fs::write(data.join("shared.mkv"), b"a").unwrap();
+        std::fs::write(data.join("solo.mkv"), b"b").unwrap();
+        std::fs::write(parent.join("escape.mkv"), b"c").unwrap();
+
+        remove_series_sources(&pool, &data, "s").await.expect("cleanup");
+        // Shared file (two rows) and the solo file are gone; the empty path
+        // is a no-op; the escaping path was never touched.
+        assert!(!data.join("shared.mkv").exists());
+        assert!(!data.join("solo.mkv").exists());
+        assert!(parent.join("escape.mkv").exists());
+
+        // Idempotent: a second pass (rows already deleted) still succeeds.
+        remove_series_sources(&pool, &data, "s").await.expect("second pass");
+        remove_series_sources(&pool, &data, "missing").await.expect("unknown series");
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_file(parent.join("escape.mkv"));
+    }
+}
