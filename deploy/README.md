@@ -8,7 +8,7 @@
         ┌────────────────────────────▼───────────────────────────┐
         │  СЕРВЕР 1 — 192.168.0.102                              │
         │  docker compose (deploy/server1):                      │
-        │    nginx ──► backend ──► qbittorrent                   │
+        │    nginx ──► backend ──► qBittorrent (torr.r-o-o-t.net)│
         │       ▲          │                                     │
         └───────┼──────────┼─────────────────────────────────────┘
                 │          │  HTTP: 4041 (транскодер тянет исходники
@@ -19,6 +19,10 @@
         │    zef-transcoder (FFmpeg + HLS)                       │
         └────────────────────────────────────────────────────────┘
 ```
+
+qBittorrent **не входит** в этот compose — он уже развёрнут на сервере 1
+(`https://torr.r-o-o-t.net`); backend обращается к нему по URL из `.env`, а
+каталог загрузок монтируется в контейнер backend только на чтение.
 
 Общий файловый доступ **не нужен**: транскодер забирает исходник по HTTP
 с capability-токеном (`/api/internal/*`, Range-запросы — перемотка работает),
@@ -41,37 +45,37 @@ openssl rand -hex 32   # → TRANSCODER_TOKEN   (одинаков для обо�
 openssl rand -hex 32   # → ZEF_INTERNAL_TOKEN (только сервер 1)
 ```
 
-## Сервер 1 — backend + frontend + qBittorrent
+## Сервер 1 — backend + frontend
 
 ```bash
 git clone https://github.com/Taiidzy/Zef.git
 cd Zef/deploy/server1
 
 cp .env.example .env
-vi .env        # вставьте оба секрета; DATA_DIR, TZ — при необходимости
+vi .env        # вставьте два секрета + пароль qBittorrent
 
-sudo mkdir -p /srv/zef/data   # DATA_DIR должен существовать до первого старта
+sudo mkdir -p /mnt/storage2/zef/data   # DATA_DIR должен существовать до первого старта
 
-docker compose up -d --build  # сборка backend + nginx + qbittorrent
+docker compose up -d --build  # сборка backend + nginx
 ```
 
-### Настройка qBittorrent (один раз)
+### Существующий qBittorrent (torr.r-o-o-t.net)
 
-Web UI слушает только `127.0.0.1:8080` — подключитесь по SSH-туннелю:
+Отдельная настройка не нужна — backend уже направлен на твой инстанс
+(`QBITTORRENT_URL` в `.env`), пароль задаётся там же (`QBITTORRENT_PASSWORD`)
+либо позже в **Настройки → qBittorrent** внутри Zef (хранится в БД).
+Каталог загрузок монтируется в контейнер backend **только на чтение** —
+Zef читает исходники, а удаление идёт только через qBittorrent API.
+
+Проверка связи backend ↔ qB (после старта):
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 <user>@192.168.0.102
-# затем в браузере: http://127.0.0.1:8080  (логин admin / adminadmin,
-# если пароль другой — смотрите docker compose logs qbittorrent)
+docker compose exec backend sh -c 'wget -qO- --header="Referer: https://torr.r-o-o-t.net" https://torr.r-o-o-t.net/api/v2/app/version || echo "qB недоступен из контейнера"'
 ```
 
-1. **Настройки → Веб-интерфейс** — смените пароль; впишите его в
-   `deploy/server1/.env` (`QBITTORRENT_PASSWORD`) и выполните
-   `docker compose up -d backend` — либо задайте его позже в
-   **Настройки → qBittorrent** внутри Zef (хранится в БД, не в .env).
-2. **Настройки → Загрузки → Каталог по умолчанию** → `/downloads`
-   (контейнерный путь, общий с backend — `QBITTORRENT_PATH_MAP` не нужен).
-3. Порт торрентов `6881/tcp+udp` уже опубликован.
+Если недоступен — вероятна «петля» hairpin NAT (домен указывает на внешний
+IP, а сервер за NAT): замените `QBITTORRENT_URL` на внутренний адрес
+(например `http://192.168.0.102`).
 
 ### Host-nginx + HTTPS (домен zef.r-o-o-t.net)
 
@@ -100,7 +104,7 @@ sudo nginx -t && sudo systemctl reload nginx
 ```bash
 curl -fsS http://127.0.0.1:1091/ >/dev/null && echo "frontend OK"
 curl -fsS http://127.0.0.1:1091/api/auth/status && echo " backend OK"
-docker compose ps        # backend, nginx, qbittorrent — running
+docker compose ps        # backend, nginx — running
 ```
 
 Откройте сайт → страница первоначальной регистрации → создайте администратора.
@@ -153,12 +157,15 @@ curl -fsS http://192.168.0.116:4041/healthz && echo "transcoder OK"
 
 | Где | Переменная | Значение |
 |---|---|---|
-| server1 | `transcode` | `true` — импорт/конвертация/просмотр идут на сервер 2 |
+| server1 | `transcode` | `true` — импорт/конвертация идут на сервер 2 |
+| server1 | `TRANSCODING_ENABLED` | `true` — и живой просмотр идёт через сервер 2 (`false` — только готовый HLS/Direct Play) |
 | server1 | `server_transcode` | `192.168.0.116` (LAN-адрес сервера 2) |
 | server1 | `ZEF_INTERNAL_BASE_URL` | `http://192.168.0.102:1091` — откуда сервер 2 тянет исходники |
 | server1 + server2 | `TRANSCODER_TOKEN` | один и тот же общий секрет |
 | server1 | `ZEF_INTERNAL_TOKEN` | capability-токен внутреннего endpoint'а |
-| server1 | `DATA_DIR` | `/srv/zef/data` — медиатека, SQLite, постеры |
+| server1 | `DATA_DIR` | `/mnt/storage2/zef/data` — медиатека, SQLite, постеры |
+| server1 | `QBITTORRENT_URL` | `https://torr.r-o-o-t.net` — существующий qBittorrent |
+| server1 | `QB_DOWNLOADS_DIR` | `/home/taiidzy/qbittorrent/downloads` — монтируется `:ro` |
 | server1 | `ZEF_COOKIE_SECURE` | `true` только за HTTPS |
 
 ## Обновление
