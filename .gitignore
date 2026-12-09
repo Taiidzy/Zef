@@ -30,3 +30,6 @@ Thumbs.db
 
 # Local transcoder output when run directly from transcoder/
 transcode-cache/
+
+# Path-dependency crate: no lockfile of its own (workspace root owns deps)
+crates/zef-media/Cargo.lock
