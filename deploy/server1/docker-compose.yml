@@ -1,0 +1,95 @@
+# Zef — server 1: backend + frontend (nginx) + qBittorrent.
+#
+# The transcoder deliberately lives on ANOTHER machine (server 2), so this
+# stack has no `transcoder` service: the backend talks to it over HTTP
+# (transcode=true, local_transcode=false, see .env).
+#
+# Run from this directory:  docker compose up -d --build
+# Full walkthrough:         deploy/README.md
+services:
+  backend:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    image: zef-backend
+    restart: unless-stopped
+    environment:
+      ZEF_ADDR: 0.0.0.0:4040
+      # Bind-mount, not a container path: the process always sees /app/data.
+      DATA_DIR: /app/data
+      ZEF_COOKIE_SECURE: "${ZEF_COOKIE_SECURE:-false}"
+      TRANSCODING_ENABLED: "${TRANSCODING_ENABLED:-true}"
+      MAX_TRANSCODE_SESSIONS: "${MAX_TRANSCODE_SESSIONS:-2}"
+      MAX_TRANSCODE_RESOLUTION: "${MAX_TRANSCODE_RESOLUTION:-1080}"
+      # ---- Remote transcoder (server 2) --------------------------------
+      # true  -> playback AND import/conversion go through zef-transcoder;
+      #           if the service is unreachable the task fails (by design).
+      # false -> import uses the FFmpeg inside this container instead.
+      transcode: "${transcode:-true}"
+      local_transcode: "false"
+      server_transcode: "${server_transcode:-192.168.0.116}"
+      TRANSCODER_PORT: "${TRANSCODER_PORT:-4041}"
+      # Shared secret with the transcoder; set the SAME value in
+      # deploy/server2/.env.
+      TRANSCODER_TOKEN: "${TRANSCODER_TOKEN:-}"
+      # Address the TRANSCODER uses to pull source files from this backend.
+      # Not 127.0.0.1 — that would point at the transcoder's own machine.
+      ZEF_INTERNAL_BASE_URL: "${ZEF_INTERNAL_BASE_URL:-http://192.168.0.102:1091}"
+      # Stable capability token for /api/internal/* (random per start if empty).
+      ZEF_INTERNAL_TOKEN: "${ZEF_INTERNAL_TOKEN:-}"
+      # ---- qBittorrent (sibling container, same compose network) --------
+      QBITTORRENT_URL: "http://qbittorrent:8080"
+      QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
+      QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+      # Both sides see the same /downloads path — no mapping needed.
+      QBITTORRENT_PATH_MAP: ""
+      ZEF_IMPORT_CLEANUP_DAYS: "${ZEF_IMPORT_CLEANUP_DAYS:-0}"
+    volumes:
+      - ${DATA_DIR:-/srv/zef/data}:/app/data
+      # Read-only: Zef reads the sources; deletion happens through the
+      # qBittorrent API, never by unlinking files behind its back.
+      - qb-downloads:/downloads:ro
+    depends_on:
+      - qbittorrent
+    # No host port on purpose: the frontend nginx and the LAN endpoint below
+    # are the only ways in.
+
+  qbittorrent:
+    image: qbittorrent/qbittorrent:latest
+    restart: unless-stopped
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-UTC}"
+      WEBUI_PORT: "8080"
+      TORRENTING_PORT: "6881"
+    volumes:
+      - qb-config:/config
+      - qb-downloads:/downloads
+    ports:
+      # Web UI on loopback only — reach it with an SSH tunnel:
+      #   ssh -L 8080:127.0.0.1:8080 <server1>
+      - "127.0.0.1:8080:8080"
+      # Torrent traffic for peers on the LAN / port forwarding.
+      - "6881:6881"
+      - "6881:6881/udp"
+
+  nginx:
+    build:
+      context: ../..
+      dockerfile: frontend/Dockerfile.nginx
+    image: zef-nginx
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      # Loopback: the host nginx (zef.r-o-o-t.net, TLS) proxies here.
+      - "127.0.0.1:${ZEF_HTTP_PORT:-1091}:80"
+      # LAN address: the transcoder on server 2 pulls sources through here
+      # (ZEF_INTERNAL_BASE_URL=http://192.168.0.102:1091). If this server
+      # gets a different IP, update both this line and .env.
+      - "192.168.0.102:${ZEF_HTTP_PORT:-1091}:80"
+
+volumes:
+  qb-config:
+  qb-downloads:

@@ -1,0 +1,42 @@
+# Zef — server 2: the standalone transcoder (zef-transcoder).
+#
+# Nothing else runs here. The backend on server 1 talks to this service over
+# HTTP (see deploy/server1/.env: server_transcode=192.168.0.116), and this
+# service pulls source files back from the backend through
+# ZEF_INTERNAL_BASE_URL — no shared filesystem is required.
+#
+# Run from this directory:  docker compose up -d --build
+# Full walkthrough:         deploy/README.md
+services:
+  transcoder:
+    build:
+      context: ../..
+      dockerfile: transcoder/Dockerfile
+    image: zef-transcoder
+    restart: unless-stopped
+    environment:
+      TRANSCODER_ADDR: 0.0.0.0:4041
+      TRANSCODER_WORK_DIR: /var/lib/zef-transcoder
+      # Concurrent playback sessions / concurrent FFmpeg processes.
+      TRANSCODER_MAX_JOBS: "${TRANSCODER_MAX_JOBS:-4}"
+      TRANSCODER_MAX_CONCURRENT_ENCODES: "${TRANSCODER_MAX_CONCURRENT_ENCODES:-3}"
+      # Stop an encoder that has not served a segment for this long.
+      TRANSCODER_IDLE_SECONDS: "${TRANSCODER_IDLE_SECONDS:-120}"
+      TRANSCODER_SEGMENT_SECONDS: "${TRANSCODER_SEGMENT_SECONDS:-6}"
+      TRANSCODER_JOB_CACHE_MB: "${TRANSCODER_JOB_CACHE_MB:-2048}"
+      # MUST match TRANSCODER_TOKEN in deploy/server1/.env.
+      TRANSCODER_TOKEN: "${TRANSCODER_TOKEN:-}"
+      # Encoder tuning (can differ from the import-time encoder).
+      TRANSCODER_PRESET: "${TRANSCODER_PRESET:-veryfast}"
+      TRANSCODER_CRF: "${TRANSCODER_CRF:-23}"
+    ports:
+      # Bound to this machine's LAN IP so the API is reachable from server 1
+      # (192.168.0.116) but never from other interfaces. If the IP changes,
+      # update this line and server_transcode in deploy/server1/.env.
+      - "192.168.0.116:4041:4041"
+    volumes:
+      # HLS segment cache — disposable, never on the media library disk.
+      - transcode-cache:/var/lib/zef-transcoder
+
+volumes:
+  transcode-cache:
