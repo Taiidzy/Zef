@@ -121,6 +121,47 @@ vi .env        # TRANSCODER_TOKEN — тот же, что на сервере 1
 docker compose up -d --build
 ```
 
+### Сервер 2 — GPU (NVENC)
+
+Конвертация идёт на видеокарте (NVENC) вместо CPU: импорт фильмов и живые
+сегменты становятся заметно быстрее. Без GPU-настройки сервис спокойно
+работает на CPU — `TRANSCODER_VIDEO_ENCODER=auto` сам пробует NVENC и
+откатывается на `libx264`, если устройства не видно (это видно в
+`/healthz` по полю `encoder` и в логах предупреждением).
+
+**1. NVIDIA Container Toolkit** (один раз, нужен root):
+
+```bash
+curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+  | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+  | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+  | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+sudo apt-get update
+sudo apt-get install -y nvidia-container-toolkit
+
+sudo nvidia-ctk runtime configure --runtime=docker   # добавляет runtime nvidia
+sudo systemctl restart docker
+```
+
+**2. Старт с GPU-оверлеем** (важно: оба файла `-f`):
+
+```bash
+cd Zef/deploy/server2
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+```
+
+**3. Проверка:**
+
+```bash
+curl -s http://192.168.0.116:4041/healthz | grep encoder
+# → "encoder": "h264_nvenc"   (GPU работает)
+# → "encoder": "libx264"      (GPU не виден — смотрите docker compose logs transcoder)
+```
+
+> При обновлении всегда передавайте оба `-f`-файла: обычный
+> `docker compose up -d` пересоздаст контейнер уже без GPU.
+
 ### Файрвол (сервер 2)
 
 К API транскодера должен обращаться **только сервер 1** (порт привязан к
@@ -174,6 +215,8 @@ curl -fsS http://192.168.0.116:4041/healthz && echo "transcoder OK"
 # на каждом сервере
 cd Zef && git pull
 cd deploy/server1 && docker compose up -d --build   # или server2
+# сервер 2 с GPU (если используется) — оба файла:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
 При `transcode=true` недоступность сервера 2 **не даёт тихого отката** на

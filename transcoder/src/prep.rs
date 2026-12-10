@@ -415,6 +415,7 @@ async fn run(job: Arc<PrepJob>, st: Arc<AppState>) {
     }
 
     let ffmpeg = st.cfg.ffmpeg.clone();
+    let encoder = st.cfg.video_encoder.clone();
     let ctl = PrepCtl { job: job.clone() };
     let progress = {
         let job = job.clone();
@@ -438,6 +439,7 @@ async fn run(job: Arc<PrepJob>, st: Arc<AppState>) {
                 job.max_height,
                 &job.preset,
                 &job.crf,
+                &encoder,
                 job.threads,
                 Some(&ctl),
                 progress,
@@ -453,6 +455,7 @@ async fn run(job: Arc<PrepJob>, st: Arc<AppState>) {
                 job.height,
                 &job.preset,
                 &job.crf,
+                &encoder,
                 job.threads,
                 Some(&ctl),
                 progress,

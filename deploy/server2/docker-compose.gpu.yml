@@ -1,0 +1,24 @@
+# Zef server 2 — GPU overlay: hands the NVIDIA device to the transcoder so
+# NVENC (h264_nvenc) can be used for imports and live segments.
+#
+# The base docker-compose.yml stays GPU-free on purpose: without this file
+# the service runs on CPU, so a host without a GPU or without the NVIDIA
+# Container Toolkit keeps working (TRANSCODER_VIDEO_ENCODER=auto then
+# resolves to libx264 by itself).
+#
+# Requires the NVIDIA Container Toolkit on the host — see deploy/README.md,
+# section «Сервер 2 — GPU (NVENC)». Start with BOTH files:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+#
+# Passing only docker-compose.yml again re-creates the container without
+# the GPU — always keep the second -f flag in your update command.
+services:
+  transcoder:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

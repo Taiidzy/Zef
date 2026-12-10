@@ -1302,6 +1302,7 @@ mod tests {
         crate::services::prep::PrepConfig {
             ffprobe: "ffprobe",
             ffmpeg: "ffmpeg",
+            video_encoder: zef_media::prep::ENCODER_X264,
             transcoder: None,
         }
     }

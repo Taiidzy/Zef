@@ -818,6 +818,7 @@ mod tests {
             transcode_max_resolution: 1080,
             ffmpeg_path: "ffmpeg".into(),
             ffprobe_path: "ffprobe".into(),
+            video_encoder: zef_media::prep::ENCODER_X264.into(),
             rgb_controller_url: None,
             rgb_controller_token: None,
             transcoder: crate::config::TranscoderConfig::disabled(),

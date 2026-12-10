@@ -115,6 +115,7 @@ async fn healthz(State(st): State<Arc<AppState>>) -> Response {
         "uptime_seconds": st.started.elapsed().as_secs(),
         "idle_timeout_seconds": st.cfg.idle.as_secs(),
         "segment_seconds": st.cfg.segment_seconds,
+        "encoder": st.cfg.video_encoder,
     });
     let status = if st.ffmpeg_ok {
         StatusCode::OK

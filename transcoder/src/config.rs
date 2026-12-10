@@ -26,6 +26,10 @@ pub struct Config {
     pub encode_timeout: Duration,
     pub preset: String,
     pub crf: String,
+    /// Requested video encoder: `auto`, `libx264` or `h264_nvenc`.
+    /// [`Config::resolve_encoder`] replaces `auto` (and a GPU encoder that
+    /// turns out to be unusable) with the effective encoder at startup.
+    pub video_encoder: String,
     pub audio_bitrate: String,
     /// Per-session on-disk segment cache, in bytes.
     pub job_cache_bytes: u64,
@@ -72,9 +76,33 @@ impl Config {
             ),
             preset: env_any(&["TRANSCODER_PRESET"]).unwrap_or_else(|| "veryfast".into()),
             crf: env_any(&["TRANSCODER_CRF"]).unwrap_or_else(|| "23".into()),
+            video_encoder: env_any(&["TRANSCODER_VIDEO_ENCODER"]).unwrap_or_else(|| "auto".into()),
             audio_bitrate: env_any(&["TRANSCODER_AUDIO_BITRATE"]).unwrap_or_else(|| "160k".into()),
             job_cache_bytes: num("TRANSCODER_JOB_CACHE_MB", 2048) * 1024 * 1024,
             token: env_any(&["TRANSCODER_TOKEN"]),
+        }
+    }
+
+    /// Replace the requested encoder with one FFmpeg can actually use here.
+    ///
+    /// `auto` probes NVENC; an explicit `h264_nvenc` is probed as well and
+    /// silently downgraded to CPU with a warning — a GPU that is missing
+    /// (container without a device, driver mismatch) must degrade into slow
+    /// encodes, never into failing imports and unplayable sessions.
+    pub async fn resolve_encoder(&mut self) {
+        use zef_media::prep::{encoder_available, ENCODER_NVENC, ENCODER_X264};
+        let requested = self.video_encoder.clone();
+        if requested == ENCODER_X264 {
+            return;
+        }
+        if encoder_available(&self.ffmpeg, ENCODER_NVENC).await {
+            self.video_encoder = ENCODER_NVENC.into();
+            tracing::info!("video encoder: {ENCODER_NVENC} (requested: {requested})");
+        } else {
+            self.video_encoder = ENCODER_X264.into();
+            tracing::warn!(
+                "{requested} requested but NVENC is not usable here; falling back to {ENCODER_X264}"
+            );
         }
     }
 }

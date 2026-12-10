@@ -47,6 +47,72 @@ pub trait PrepControl: Send + Sync {
 /// HLS segment length used by every import-time package.
 const SEGMENT_SECONDS: u32 = 6;
 
+/// CPU encoder: always available, the safe default everywhere.
+pub const ENCODER_X264: &str = "libx264";
+/// NVENC encoder: needs a GPU visible to FFmpeg. Callers resolve the
+/// `auto` setting through [`encoder_available`] before passing it here.
+pub const ENCODER_NVENC: &str = "h264_nvenc";
+
+/// x264 preset name → NVENC preset (`p1` fastest … `p7` slowest).
+///
+/// `TRANSCODER_PRESET` and the import settings store x264 names; an explicit
+/// `p1`…`p7` passes through so a GPU deployment can be tuned directly.
+pub fn nvenc_preset(preset: &str) -> &str {
+    if matches!(preset, "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7") {
+        return preset;
+    }
+    match preset {
+        "ultrafast" | "superfast" => "p1",
+        "veryfast" | "faster" => "p3",
+        "fast" => "p4",
+        "medium" => "p5",
+        "slow" | "slower" | "veryslow" => "p7",
+        _ => "p4",
+    }
+}
+
+/// Whether FFmpeg can actually use `encoder` on this machine.
+///
+/// A GPU encoder that cannot initialise (no card, driver not visible inside
+/// the container) fails only at encode time, which would break every import
+/// and playback session; probing once at startup lets the service fall back
+/// to [`ENCODER_X264`] instead.
+pub async fn encoder_available(ffmpeg: &str, encoder: &str) -> bool {
+    if encoder == ENCODER_X264 {
+        return true;
+    }
+    tokio::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Frames per second of the primary video stream, when reported.
+fn frame_rate(p: &MediaProbe) -> Option<f64> {
+    let raw = p.videos().next()?.r_frame_rate.as_deref()?;
+    let (num, den) = raw.split_once('/')?;
+    let num: f64 = num.parse().ok()?;
+    let den: f64 = den.parse().ok()?;
+    (den > 0.0 && num > 0.0).then_some(num / den)
+}
+
 /// Output size for a package/variant: display aspect ratio preserved, both
 /// dimensions even, never upscaled above the source, capped at `max_height`.
 pub fn output_dimensions(probe: &MediaProbe, max_height: u32) -> (u32, u32) {
@@ -134,6 +200,7 @@ pub async fn prepare_hls<F>(
     max_height: u32,
     preset: &str,
     crf: &str,
+    encoder: &str,
     threads: Option<i64>,
     control: Option<&dyn PrepControl>,
     mut progress: F,
@@ -159,6 +226,7 @@ where
         max_height,
         preset,
         crf,
+        encoder,
         threads,
         control,
         &mut progress,
@@ -299,6 +367,7 @@ async fn run_video<F>(
     max: u32,
     preset: &str,
     crf: &str,
+    encoder: &str,
     threads: Option<i64>,
     ctl: Option<&dyn PrepControl>,
     progress: &mut F,
@@ -331,7 +400,15 @@ where
     if copy {
         c.args(["-c:v", "copy"]);
     } else {
-        c.args(["-c:v", "libx264", "-preset", preset, "-crf", crf]);
+        let nvenc = encoder == ENCODER_NVENC;
+        if nvenc {
+            // NVENC: constant-quality VBR, same quality knob as `-crf`.
+            c.args(["-c:v", "h264_nvenc", "-preset", nvenc_preset(preset)])
+                .args(["-rc", "vbr", "-cq", crf])
+                .args(["-profile:v", "high"]);
+        } else {
+            c.args(["-c:v", "libx264", "-preset", preset, "-crf", crf]);
+        }
         if out_w > 0 && out_h > 0 {
             // Scale to the exact display geometry, then make the pixels
             // square so no player has to guess the aspect ratio.
@@ -342,11 +419,23 @@ where
         } else {
             c.args(["-vf", "setsar=1,format=yuv420p"]);
         }
-        c.args([
-            "-force_key_frames",
-            &format!("expr:gte(t,n_forced*{SEGMENT_SECONDS})"),
-        ]);
-        c.args(["-sc_threshold", "0"]);
+        if nvenc {
+            // NVENC ignores -force_key_frames/-sc_threshold: a fixed GOP of
+            // exactly one segment with a forced IDR keeps every HLS cut on
+            // a keyframe (`-forced-idr 1` — the default 0 emits non-IDR
+            // keyframes and players stall on those boundaries).
+            let fps = frame_rate(p).unwrap_or(30.0).clamp(1.0, 240.0);
+            let keyint = (fps * f64::from(SEGMENT_SECONDS)).round().max(1.0) as u64;
+            c.args(["-g", &keyint.to_string()])
+                .args(["-forced-idr", "1"])
+                .args(["-no-scenecut", "1"]);
+        } else {
+            c.args([
+                "-force_key_frames",
+                &format!("expr:gte(t,n_forced*{SEGMENT_SECONDS})"),
+            ]);
+            c.args(["-sc_threshold", "0"]);
+        }
     }
     c.args([
         "-max_muxing_queue_size",
@@ -552,6 +641,7 @@ pub async fn prepare_video_variant<F>(
     height: u32,
     preset: &str,
     crf: &str,
+    encoder: &str,
     threads: Option<i64>,
     control: Option<&dyn PrepControl>,
     mut progress: F,
@@ -568,6 +658,7 @@ where
         height,
         preset,
         crf,
+        encoder,
         threads,
         control,
         &mut progress,
@@ -669,5 +760,17 @@ mod tests {
         assert_eq!(aac_layout(6, None), Some("5.1"));
         assert_eq!(aac_layout(8, None), Some("7.1"));
         assert_eq!(aac_layout(0, None), None);
+    }
+
+    #[test]
+    fn x264_presets_map_onto_nvenc_presets() {
+        // x264 names from the settings are translated, explicit p1..p7
+        // names pass through untouched for GPU-tuned deployments.
+        assert_eq!(nvenc_preset("ultrafast"), "p1");
+        assert_eq!(nvenc_preset("veryfast"), "p3");
+        assert_eq!(nvenc_preset("medium"), "p5");
+        assert_eq!(nvenc_preset("veryslow"), "p7");
+        assert_eq!(nvenc_preset("p6"), "p6");
+        assert_eq!(nvenc_preset("something-else"), "p4");
     }
 }

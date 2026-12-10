@@ -385,6 +385,7 @@ pub async fn start_conversion(
             let prep_cfg = crate::services::prep::PrepConfig {
                 ffprobe: &st.config.ffprobe_path,
                 ffmpeg: &st.config.ffmpeg_path,
+                video_encoder: &st.config.video_encoder,
                 transcoder: st.config.transcoder.enabled.then_some(&st.transcoder),
             };
             let result = crate::services::prep::prepare_variant(

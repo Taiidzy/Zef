@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
+use zef_media::prep::{nvenc_preset, ENCODER_NVENC};
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct AudioSpec {
@@ -542,23 +543,46 @@ impl Job {
                     .arg(format!(
                         "scale={}:{}:flags=lanczos,setsar=1,format=yuv420p",
                         self.out_w, self.out_h
-                    ))
-                    .arg("-c:v")
-                    .arg("libx264")
-                    .arg("-preset")
-                    .arg(&cfg.preset)
-                    .arg("-crf")
-                    .arg(&cfg.crf)
-                    .arg("-profile:v")
-                    .arg("high")
-                    .arg("-g")
-                    .arg(keyint.to_string())
-                    .arg("-keyint_min")
-                    .arg(keyint.to_string())
-                    .arg("-sc_threshold")
-                    .arg("0")
-                    .arg("-force_key_frames")
-                    .arg("0");
+                    ));
+                if cfg.video_encoder == ENCODER_NVENC {
+                    // NVENC: constant-quality VBR, fixed one-segment GOP.
+                    // `-forced-idr 1` is required — by default the encoder
+                    // flags non-IDR frames as keyframes and every seek across
+                    // a segment boundary then stalls on a broken GOP.
+                    cmd.arg("-c:v")
+                        .arg("h264_nvenc")
+                        .arg("-preset")
+                        .arg(nvenc_preset(&cfg.preset))
+                        .arg("-rc")
+                        .arg("vbr")
+                        .arg("-cq")
+                        .arg(&cfg.crf)
+                        .arg("-profile:v")
+                        .arg("high")
+                        .arg("-g")
+                        .arg(keyint.to_string())
+                        .arg("-forced-idr")
+                        .arg("1")
+                        .arg("-no-scenecut")
+                        .arg("1");
+                } else {
+                    cmd.arg("-c:v")
+                        .arg("libx264")
+                        .arg("-preset")
+                        .arg(&cfg.preset)
+                        .arg("-crf")
+                        .arg(&cfg.crf)
+                        .arg("-profile:v")
+                        .arg("high")
+                        .arg("-g")
+                        .arg(keyint.to_string())
+                        .arg("-keyint_min")
+                        .arg(keyint.to_string())
+                        .arg("-sc_threshold")
+                        .arg("0")
+                        .arg("-force_key_frames")
+                        .arg("0");
+                }
             }
             MediaKind::Audio(n) => {
                 let spec = &self.audio[n];

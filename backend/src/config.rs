@@ -215,6 +215,9 @@ pub struct Config {
     pub ffmpeg_path: String,
     /// Path to ffprobe binary.
     pub ffprobe_path: String,
+    /// Video encoder for local (in-process) preparation: `libx264` or
+    /// `h264_nvenc`. The external transcoder resolves its own setting.
+    pub video_encoder: String,
     /// RGB controller API base URL, optional: Ambient Light is inert without it.
     pub rgb_controller_url: Option<String>,
     /// Private server-to-server credential; never serialized to the browser.
@@ -259,6 +262,11 @@ impl Config {
             .unwrap_or(1080);
         let ffmpeg_path = std::env::var("ZEF_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
         let ffprobe_path = std::env::var("ZEF_FFPROBE").unwrap_or_else(|_| "ffprobe".into());
+        let video_encoder = std::env::var("ZEF_VIDEO_ENCODER")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| zef_media::prep::ENCODER_X264.into());
         let rgb_controller_url = std::env::var("ZEF_RGB_CONTROLLER_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -315,6 +323,7 @@ impl Config {
             transcode_max_resolution,
             ffmpeg_path,
             ffprobe_path,
+            video_encoder,
             rgb_controller_url,
             rgb_controller_token,
             transcoder,

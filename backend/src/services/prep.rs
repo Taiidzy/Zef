@@ -35,6 +35,9 @@ const ENCODE_SHARE: f64 = 90.0;
 pub struct PrepConfig<'a> {
     pub ffprobe: &'a str,
     pub ffmpeg: &'a str,
+    /// Video encoder for the local branch (`libx264` / `h264_nvenc`).
+    /// The external service resolves its own from its environment.
+    pub video_encoder: &'a str,
     /// `Some` when preparation must run on the external service
     /// (`transcode=true`); `None` keeps FFmpeg in this process.
     pub transcoder: Option<&'a Transcoder>,
@@ -83,6 +86,7 @@ where
                 max_height,
                 preset,
                 crf,
+                prep.video_encoder,
                 threads,
                 control,
                 progress,
@@ -138,6 +142,7 @@ where
                 height,
                 preset,
                 crf,
+                prep.video_encoder,
                 threads,
                 control,
                 progress,

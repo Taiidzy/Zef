@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.ffmpeg
         );
     }
+    cfg.resolve_encoder().await;
 
     let state = Arc::new(AppState {
         job_slots: Arc::new(Semaphore::new(cfg.max_jobs)),

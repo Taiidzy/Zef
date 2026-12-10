@@ -29,6 +29,9 @@ services:
       # Encoder tuning (can differ from the import-time encoder).
       TRANSCODER_PRESET: "${TRANSCODER_PRESET:-veryfast}"
       TRANSCODER_CRF: "${TRANSCODER_CRF:-23}"
+      # auto | libx264 | h264_nvenc — `auto` probes NVENC and falls back to
+      # CPU when no usable GPU is visible inside the container.
+      TRANSCODER_VIDEO_ENCODER: "${TRANSCODER_VIDEO_ENCODER:-auto}"
     ports:
       # Bound to this machine's LAN IP so the API is reachable from server 1
       # (192.168.0.116) but never from other interfaces. If the IP changes,
