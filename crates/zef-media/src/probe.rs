@@ -15,6 +15,12 @@ pub struct StreamInfo {
     pub codec_name: Option<String>,
     #[serde(default)]
     pub codec_type: String,
+    /// Channel count of an audio stream.
+    #[serde(default)]
+    pub channels: Option<u32>,
+    /// Channel layout as FFprobe reports it ("stereo", "5.1(side)", …).
+    #[serde(default)]
+    pub channel_layout: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]

@@ -424,6 +424,36 @@ where
     Ok(())
 }
 
+/// Channel layouts the AAC encoder can write into ADTS (`chan_cfg`).
+///
+/// FFmpeg has no channel configuration for layouts such as `5.1(side)`,
+/// `quad` or `6.1`: it falls back to `chan_cfg=0`, the browser then builds a
+/// two-byte AudioSpecificConfig without a PCE, rejects the audio init
+/// segment and the player loops forever in `recoverMediaError`. Exotic
+/// layouts are therefore rematrixed to the nearest layout the AAC table
+/// knows — the channel content is preserved, only the surround positions
+/// change (side → back). Returns `None` when the channel count is unknown.
+fn aac_layout(channels: u32, layout: Option<&str>) -> Option<&'static str> {
+    const SAFE: &[&str] = &["mono", "stereo", "3.0", "4.0", "5.0", "5.1", "7.1"];
+    // An already-safe layout keeps its name: no rematrix, no quality loss.
+    if let Some(name) = layout
+        && let Some(safe) = SAFE.iter().find(|safe| **safe == name)
+    {
+        return Some(safe);
+    }
+    // Exotic or unreported: pick the nearest layout from the channel count.
+    match channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        3 => Some("3.0"),
+        4 => Some("4.0"),
+        5 => Some("5.0"),
+        6 => Some("5.1"),
+        7.. => Some("7.1"),
+        _ => None,
+    }
+}
+
 async fn run_audio(
     bin: &str,
     src: &Path,
@@ -438,10 +468,25 @@ async fn run_audio(
     if let Some(n) = threads.filter(|x| *x > 0) {
         c.args(["-threads", &n.to_string()]);
     }
-    if matches!(s.codec_name.as_deref(), Some("aac")) {
+    let channels = s.channels.unwrap_or(0);
+    let safe = aac_layout(channels, s.channel_layout.as_deref());
+    // An AAC source is copied only when its layout already has an AAC channel
+    // configuration: the browser rebuilds the init segment from the ADTS
+    // headers of the copied frames, so a `chan_cfg=0` layout (5.1(side),
+    // quad, …) would keep the player in the same reject-and-recover loop.
+    let copy = matches!(s.codec_name.as_deref(), Some("aac"))
+        && match s.channel_layout.as_deref() {
+            Some(name) => safe == Some(name),
+            // Nothing reported: one or two channels are always expressible.
+            None => channels <= 2,
+        };
+    if copy {
         c.args(["-c:a", "copy"]);
     } else {
         c.args(["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "160k"]);
+        if let Some(layout) = safe {
+            c.args(["-af", &format!("aformat=channel_layouts={layout}")]);
+        }
     }
     let out = c
         .args([
@@ -540,6 +585,8 @@ mod tests {
             index: 0,
             codec_name: Some("h264".into()),
             codec_type: "video".into(),
+            channels: None,
+            channel_layout: None,
             width: Some(w),
             height: Some(h),
             profile: None,
@@ -604,5 +651,23 @@ mod tests {
         assert!(!video_is_hls_safe(&probe(1920, 1080, Some(90.0), "1:1")));
         assert!(!video_is_hls_safe(&probe(1920, 1080, Some(180.0), "1:1")));
         assert!(!video_is_hls_safe(&probe(720, 576, None, "16:11")));
+    }
+
+    #[test]
+    fn exotic_layouts_map_to_an_aac_channel_config() {
+        // Layouts without an AAC chan_cfg are rematrixed to the nearest one.
+        assert_eq!(aac_layout(6, Some("5.1(side)")), Some("5.1"));
+        assert_eq!(aac_layout(4, Some("quad")), Some("4.0"));
+        assert_eq!(aac_layout(7, Some("6.1")), Some("7.1"));
+        assert_eq!(aac_layout(8, Some("7.1(wide)")), Some("7.1"));
+        assert_eq!(aac_layout(3, Some("2.1")), Some("3.0"));
+        // A safe layout keeps its own name: no rematrix, no quality loss.
+        assert_eq!(aac_layout(6, Some("5.1")), Some("5.1"));
+        assert_eq!(aac_layout(2, Some("stereo")), Some("stereo"));
+        assert_eq!(aac_layout(1, Some("mono")), Some("mono"));
+        // Unnamed streams fall back to the channel count; unknown stays unknown.
+        assert_eq!(aac_layout(6, None), Some("5.1"));
+        assert_eq!(aac_layout(8, None), Some("7.1"));
+        assert_eq!(aac_layout(0, None), None);
     }
 }
